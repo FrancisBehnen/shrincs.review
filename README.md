@@ -81,7 +81,7 @@ Other clients (JSON):
 | `leads/`, `graveyard/` | Leads from questions; submitted null results and failed refutations |
 | `graph/` | Knowledge-graph nodes: `spec/SPC-*`, `concepts/CON-*`, `implementations/IMP-*`, `code/COD-*`, `questions/QST-*` |
 | `people/` | Optional self-written person files `u<id>.md` |
-| `governance/` | Maintainer roster, badges, tier overrides, conflicts register, criteria |
+| `governance/` | Maintainer roster, badges, eligibility exceptions (`exceptions.yaml`, which replaced tier overrides), conflicts register, implementers, organisation admins, throughput profiles, criteria |
 | `checker/` | Shared record model and the local checker (same rules as CI) |
 | `site/`, `api/` | Static site (Astro) and task API (Effect HTTP + SQLite) |
 | `scripts/` | Check suite, the seed generators (`scripts/seed/`) and operator tools (`scripts/ops/`) |
