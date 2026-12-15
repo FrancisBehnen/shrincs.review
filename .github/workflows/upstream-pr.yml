@@ -1,0 +1,36 @@
+name: Forward PR to upstream
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    if: github.event.label.name == 'ready-for-upstream' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open upstream PR
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
+          UPSTREAM: shrincsnet/shrincs.review
+          BASE: main
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          OWNER: ${{ github.repository_owner }}
+          TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          existing=$(gh pr list --repo "$UPSTREAM" --head "$OWNER:$HEAD_REF" --state open --json number --jq length)
+          if [ "$existing" != "0" ]; then
+            echo "Upstream PR already exists"; exit 0
+          fi
+          gh pr create --repo "$UPSTREAM" \
+            --head "$OWNER:$HEAD_REF" --base "$BASE" \
+            --title "$TITLE" \
+            --body "$PR_BODY
+
+          ---
+          Forwarded from $PR_URL"
