@@ -21,7 +21,7 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           existing=$(gh pr list --repo "$UPSTREAM" --head "$OWNER:$HEAD_REF" --state open --json number --jq length)
           if [ "$existing" != "0" ]; then
@@ -33,4 +33,4 @@ jobs:
             --body "$PR_BODY
 
           ---
-          Forwarded from $PR_URL"
+          Forwarded from \`$GITHUB_REPOSITORY\` pull request $PR_NUMBER"
