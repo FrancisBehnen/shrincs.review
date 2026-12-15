@@ -1,6 +1,6 @@
 name: Forward labelled PRs to upstream (scheduled)
 
-# Same job as upstream-pr.yml, but on a schedule, because label events made with
+# Runs on a schedule, not on label events, because label events made with
 # an integration token do not start workflows. A fork PR is forwarded once: if
 # upstream has ever had a PR from its branch (open, closed or merged), it is skipped.
 
