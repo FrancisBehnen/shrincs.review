@@ -33,6 +33,9 @@ export interface StrataPolicy {
     refresh_immediate_on_severity_at_least: Severity;
     dispatch_graveyard_reevaluation_to_swarm: boolean;
     graveyard_upgrade_guardrail_amnesty: boolean;
+    auto_dispatch_digests?: boolean;
+    max_open_digest_tasks?: number;
+    digest_priority?: number;
   };
 }
 
@@ -45,7 +48,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
       title: "SHRINCS Specification, Reference & Formal Proofs",
       short_title: "Spec & Formal Proofs",
       summary: "The normative SHRINCS BIP specification (bip-XXXX.md, BIP PR 2407; SHRINCS.md), Python reference implementation (impl/shrincs.py), official vector generator, Security Analysis papers, and Rocq/Lean formalizations.",
-      pin_keys: ["bip", "bip-src", "bip-pr", "bip-impl", "bip-vectors", "bip-snapshot", "libshrincs", "sa", "sa-lean-1", "sa-lean-2"],
+      pin_keys: ["bip", "bip-src", "bip-pr", "bip-impl", "bip-vectors", "bip-snapshot", "libshrincs", "libshrincs-full", "libshrincs-hgrind", "libshrincs-tutorial", "sa", "sa-lean-1", "sa-lean-2"],
     },
     "core-consensus": {
       order: 2,
@@ -84,8 +87,10 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
     net_node_non_consensus_cod_patterns: [
       "-p2p-", "-propagation", "-relay", "-compact", "-resource", "-sigcache",
       "-wallet", "-psbt", "-descriptor", "-rpc-", "-mempool-", "-policy", "-eviction", "-tests", "-vectors",
+      "-qt-", "-gui-",
     ],
     net_node_non_consensus_path_prefixes: [
+      "src/qt/", "src/gui/", "src/interfaces/", "src/ipc/", "src/util/", "src/logging", "src/common/",
       "src/net_processing", "src/net", "src/p2p", "src/blockencodings", "src/script/sigcache",
       "src/wallet/", "src/script/sign", "src/script/descriptor", "src/addresstype",
       "src/rpc/", "src/policy/", "src/txmempool", "src/node/",
@@ -109,6 +114,93 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
   },
 };
 
+export const DEFAULT_POINTS_POLICY: PointsPolicy = {
+  version: "points-10",
+  finding_accepted: { informational: 50, low: 300, medium: 1600, high: 5000, critical: 10000 },
+  finding_refuted: { informational: -200, low: -400, medium: -1000, high: -3000, critical: -6000 },
+  duplicate_spam_penalty: -200,
+  duplicate_free_count_30d: 2,
+  corroboration_window_hours: 24,
+  review_matched_accept: { informational: 75, low: 125, medium: 300, high: 600, critical: 1000 },
+  accept_review_pool_max_multiples: 3,
+  review_matched_duplicate: 100,
+  base_refute_rate: { informational: 100, low: 200, medium: 450, high: 1200, critical: 2400 },
+  review_mismatched_accept: { informational: -100, low: -200, medium: -500, high: -1000, critical: -1800 },
+  review_mismatched_refute: { informational: -40, low: -75, medium: -175, high: -400, critical: -750 },
+  fact_check_overturn_bonus: { informational: 50, low: 100, medium: 250, high: 600, critical: 1000 },
+  overclaim_one_tier_haircut: 0.85,
+  overclaim_haircut: 0.7,
+  scale_refutation_penalty_by_mission: true,
+  review_calibration_bonus: 75,
+  low_finding_target_decay: [
+    { max_prior: 2, multiplier: 1.0 },
+    { max_prior: 4, multiplier: 0.5 },
+    { max_prior: null, multiplier: 0.25 },
+  ],
+  mission_multipliers: {
+    "core-protocol": 1.5,
+    "core-consensus": 1.5,
+    "core-node": 1.35,
+    "core-libraries": 1.1,
+    "auxiliary-apps": 0.75,
+    "inventory-only": 0.35,
+    deprioritized: 0.05,
+  },
+  core_library_pins: ["net-wallet", "net-miniscript"],
+  inventory_only_pins: ["net-explorer"],
+  upgrade_hazard_bonus: { multiplier: 1.2, min_severity: "medium" },
+  review_matched_object: 25,
+  review_matched_deliverable: 75,
+  review_matched_object_refute: 150,
+  review_matched_deliverable_refute: 300,
+  review_mismatched_object: -75,
+  object_rejected_penalty: { graveyard: -300, graph: -300, deliverable: -800 },
+  graveyard_mission_check: 25,
+  null_result_accepted: 40,
+  null_result_daily_cap: 600,
+  null_result_target_decay: [
+    { max_prior: 3, centipoints: 40 },
+    { max_prior: 8, centipoints: 25 },
+    { max_prior: null, centipoints: 10 },
+  ],
+  failed_refutation_accepted: 250,
+  failed_refutation_daily_cap: 1000,
+  guardrail_release: 0,
+  deliverable_range: [400, 6000],
+  vectors_by_outcome: 800,
+  adapter_by_outcome: 2500,
+  explainer_module: 1000,
+  web_digest_accepted: 300,
+  web_topic_accepted: 900,
+  deliverable_daily_cap: 2400,
+  graph_node: 60,
+  graph_link: 25,
+  graph_daily_cap: 2500,
+  answer_accepted: 200,
+  answer_accepted_badge: 400,
+  answer_daily_cap: 400,
+  question_promoted: 100,
+  lead_produced_finding: 350,
+  misalignment_promoted: 300,
+  misalignment_origin_bonus: 0,
+  misalignment_finding_origin_share: 0.15,
+  follow_up_credit: 100,
+  question_batch_full: 125,
+  breadth_bonus: {
+    two_strata: 300,
+    three_strata: 600,
+    four_strata: 900,
+    deep_min_per_stratum: 3,
+    deep_three_strata: 1200,
+    deep_four_strata: 1500,
+    min_finding_severity: "low",
+    include_graph_nodes: false,
+  },
+  bug_report_accepted: { blocker: 500, major: 300, feature: 200, minor: 150, cosmetic: 50 },
+  pair_cap_per_30d: 3,
+  probation_points_threshold: -1000,
+};
+
 // Loosely typed policy accessors. Each file carries a `version` (REQ-312, REQ-5101).
 export interface Policy {
   quorum: QuorumPolicy;
@@ -121,7 +213,7 @@ export interface Policy {
   paths: Record<string, unknown> & { version: string; kinds: Record<string, string[]>; platform: string[] };
   labels: Record<string, unknown> & { version: string };
   linkTypes: { version: string; types: Record<string, LinkTypeRule> };
-  contentLint: { version: string; allowed_hosts: string[]; max_encoded_blob_chars: number; imperative_patterns: string[]; upstream_orgs: string[] };
+  contentLint: { version: string; allowed_hosts: string[]; max_encoded_blob_chars: number; imperative_patterns: string[]; guardrail_patterns?: string[]; upstream_orgs: string[] };
   quotes: Record<string, unknown> & { version: string };
   /** Throughput profiles (ADR 0020); see throughput.ts. */
   throughput: { version: string; profiles: Record<string, Record<string, number>> };
@@ -214,11 +306,11 @@ const FILES: Record<Exclude<keyof Policy, "strata">, string> = {
 export function loadPolicy(repoRoot: string): Policy {
   const out: Record<string, unknown> = {};
   for (const [key, file] of Object.entries(FILES)) {
-    out[key] = parseYaml(readFileSync(join(repoRoot, "policy", file), "utf8"), { schema: "core" });
+    out[key] = parseYaml(readFileSync(join(repoRoot, "policy", file), "utf8"), { schema: "core", uniqueKeys: true, maxAliasCount: 0 });
   }
   const strataPath = join(repoRoot, "policy", "strata.yaml");
   out.strata = existsSync(strataPath)
-    ? (parseYaml(readFileSync(strataPath, "utf8"), { schema: "core" }) as StrataPolicy)
+    ? (parseYaml(readFileSync(strataPath, "utf8"), { schema: "core", uniqueKeys: true, maxAliasCount: 0 }) as StrataPolicy)
     : DEFAULT_STRATA_POLICY;
   return out as unknown as Policy;
 }

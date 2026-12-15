@@ -1,9 +1,10 @@
 // Leasing lifecycle (01 §3.2, §4.5, §5.4–5.7, §5.10, §6.2): eligibility, dispatch, heartbeat, extend, notes,
 // release, expiry sweep, submissions and ID reservation. Every mutation runs in BEGIN IMMEDIATE with its audit entry.
 import { GUARDRAIL_REASON, guardrailHeldTaskIds, heldFromAgent, isGuardrailHeld, settleGuardrailRelease } from "./guardrail.ts";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { MAX_SUBAGENTS, buildKnowledgeAtlas, buildLeaseKnowledgeContext, envelope, followUpPolicy, newBoundary, similar, tokens, type AgentDeclaration, type Envelope, type KnowledgeAtlas, type RepoContent, type SubagentDeclaration } from "@shrincs/checker";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { MAX_SUBAGENTS, buildKnowledgeAtlas, buildLeaseKnowledgeContext, currentRound, envelope, followUpPolicy, newBoundary, similar, tokens, type AgentDeclaration, type Envelope, type KnowledgeAtlas, type RepoContent, type SubagentDeclaration } from "@shrincs/checker";
 
 const leaseAtlasCache = new WeakMap<RepoContent, KnowledgeAtlas>();
 function leaseAtlas(ctx: Ctx): KnowledgeAtlas | null {
@@ -30,7 +31,7 @@ import { lintText } from "./lint.ts";
 import {
   effectiveTier, isBadge, isConflicted, limits, newAccountAllowance, personRow, probation, requirePerson, syncException, throughput, type Capability, type PersonRow,
 } from "./people.ts";
-import { UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, hasPendingAnswer, liveState, nextId, recordReviewHistory, settleAnswered, taskDisplayTitle, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
+import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, hasPendingAnswer, liveState, nextId, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
 import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, sha256 } from "./util.ts";
 import { isSchnitzel } from "./throughput.ts";
 import { BACKLOG_REFUSAL, isBacklogged, refillWindow, taskWindow } from "./window.ts";
@@ -190,7 +191,8 @@ function applyGuardrailDisclosure(
   }
 
   const prev = parseJson<Record<string, unknown>>(l.agent, {});
-  const next: Record<string, unknown> = fullAgent ? { ...fullAgent } : { ...prev };
+  const hasPrevIdentity = typeof prev.model === "string" && typeof prev.tool === "string";
+  const next: Record<string, unknown> = hasPrevIdentity ? { ...prev } : fullAgent ? { ...fullAgent } : { ...prev };
   if (encountered !== undefined) {
     next.guardrail_encountered = encountered;
     if (!encountered && note === undefined) delete next.guardrail_note;
@@ -490,7 +492,16 @@ export function stuckState(ctx: Ctx, l: LeaseRow, now: Date): StuckState | null 
     since = new Date(last.at).getTime();
   } else {
     // A question accepted under a question-sourcing lease is progress too (ADR 0040): it stands in for a note.
-    const progress = [l.issued_at, ...notes.map((n) => n.at), ...sourcingProgress(ctx, l.id)].reduce((a, b) => (a > b ? a : b));
+    // Outage-recovery grace (`applyWorkerOutageGrace`, issue #28884) also advances the no-progress baseline.
+    const graceAt = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${`outage_grace:${l.id}`}`;
+        return rows[0]?.value ?? null;
+      }),
+    );
+    const progress = [l.issued_at, ...(graceAt ? [graceAt] : []), ...notes.map((n) => n.at), ...sourcingProgress(ctx, l.id)].reduce((a, b) => (a > b ? a : b));
     why = "no-progress";
     since = new Date(progress).getTime() + rule.no_progress_minutes * MIN;
   }
@@ -545,7 +556,38 @@ export function eligibleFor(ctx: Ctx, p: PersonRow, t: TaskRow, cap: Capability,
   const have = new Set(cap.tools.map(toolKey));
   const tools = parseJson<string[]>(t.tools, []).map(toolKey).filter((x) => x !== "none");
   if (tools.some((x) => !have.has(x))) return { ok: false, reason: "tools" };
-  if (t.kind === UNSOLICITED) return { ok: true };
+  if (t.kind === UNSOLICITED) {
+    const uLim = ctx.policy.dispatch.unsolicited_finding_limits as
+      | { max_concurrent_per_person?: number; max_per_person_per_hour?: number }
+      | undefined;
+    const maxConcurrent = typeof uLim?.max_concurrent_per_person === "number" ? uLim.max_concurrent_per_person : null;
+    const maxHourly = typeof uLim?.max_per_person_per_hour === "number" ? uLim.max_per_person_per_hour : null;
+    if ((maxConcurrent !== null && maxConcurrent >= 0) || (maxHourly !== null && maxHourly >= 0)) {
+      const now = ctx.now();
+      const nowIso = iso(now);
+      const hourCutoff = iso(addMs(now, -60 * MIN));
+      const { activeCount, hourlyCount } = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const activeRows = maxConcurrent !== null && maxConcurrent >= 0
+            ? yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases l, (SELECT ${nowIso} AS now) clock WHERE l.holder = ${p.id} AND l.task = ${UNSOLICITED} AND ${sql.literal(LIVE_LEASE_SQL)}`
+            : [{ n: 0 }];
+          const hourlyRows = maxHourly !== null && maxHourly >= 0
+            ? yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND task = ${UNSOLICITED} AND issued_at > ${hourCutoff}`
+            : [{ n: 0 }];
+          return { activeCount: activeRows[0]?.n ?? 0, hourlyCount: hourlyRows[0]?.n ?? 0 };
+        }),
+      );
+      if (maxConcurrent !== null && maxConcurrent >= 0 && activeCount >= maxConcurrent) {
+        return { ok: false, reason: "limit:unsolicited-concurrent" };
+      }
+      if (maxHourly !== null && maxHourly >= 0 && hourlyCount >= maxHourly) {
+        return { ok: false, reason: "limit:unsolicited-hourly" };
+      }
+    }
+    return { ok: true };
+  }
   // ADR 0033: a follow-up's auto task is for others; the asker (subject_authors) cannot claim it.
   // The same holds for an implementer's focus task (`<IMN>#focus`, ADR 0025 item 8) and for a question put to the
   // swarm (`<ASK>#question`, ADR 0039).
@@ -699,7 +741,7 @@ function buildActiveDuplicateIndex(
   for (const t of activeTasks) {
     if (!strictSet.has(t.kind) || isSourcing(t) || isMisalignmentTask(t)) continue;
     if (strict.answered.has(t.id) || strict.inReview.has(t.id) || strict.held.has(t.id)) continue;
-    if (tokens(t.title).size >= minTokens) {
+    if (taskDuplicateTexts(ctx, t).some((txt) => tokens(txt).size >= minTokens)) {
       hasCheckableCandidate = true;
       break;
     }
@@ -709,12 +751,14 @@ function buildActiveDuplicateIndex(
   for (const t of activeTasks) {
     if (!strictSet.has(t.kind) || isSourcing(t) || isMisalignmentTask(t)) continue;
     if (!strict.answered.has(t.id) && (strict.inReview.has(t.id) || strict.held.has(t.id))) {
+      const texts = taskDuplicateTexts(ctx, t);
+      if (texts.length === 0) continue;
       let idx = liveByKind.get(t.kind);
       if (!idx) {
         idx = new TitleIndex<"in-progress">(ctx.policy);
         liveByKind.set(t.kind, idx);
       }
-      idx.add(t.id, t.title, "in-progress");
+      for (const txt of texts) idx.add(t.id, txt, "in-progress");
     }
   }
   const answeredByKind = strict.answered.size > 0
@@ -732,10 +776,11 @@ function duplicateWithheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title" | 
   const strictKinds = singleAnswerKinds(ctx);
   if (!strictKinds.includes(t.kind) || isSourcing(t) || isMisalignmentTask(t)) return null;
   const pol = followUpPolicy(ctx.policy);
-  if (tokens(t.title).size < pol.min_tokens) return null;
+  const candidateTexts = taskDuplicateTexts(ctx, t).filter((txt) => tokens(txt).size >= pol.min_tokens);
+  if (candidateTexts.length === 0) return null;
   const strict = withheldSets(ctx);
   if (strict.answered.size > 0) {
-    const hit = answeredDuplicateIndex(ctx, strictKinds, strict.answered).get(t.kind)?.match(t.title, t.id);
+    const hit = answeredDuplicateIndex(ctx, strictKinds, strict.answered).get(t.kind)?.matchAny(candidateTexts, t.id);
     if (hit) return { kind: "duplicate-answered", otherId: hit.id };
   }
   const liveIds: string[] = [];
@@ -755,7 +800,10 @@ function duplicateWithheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title" | 
   );
   for (const r of liveRows) {
     if (isSourcing(r) || isMisalignmentTask(r)) continue;
-    if (similar(r.title, t.title, pol)) return { kind: "duplicate-in-progress", otherId: r.id };
+    const rTexts = taskDuplicateTexts(ctx, r);
+    if (rTexts.some((rt) => candidateTexts.some((ct) => similar(rt, ct, pol)))) {
+      return { kind: "duplicate-in-progress", otherId: r.id };
+    }
   }
   return null;
 }
@@ -1005,13 +1053,22 @@ function dispatchableTasks(ctx: Ctx): TaskRow[] {
 
 const ZERO_COUNTS: SlotCounts = { active: 0, fulfilled: 0 };
 
-/** Free slots on the review tasks `p` is eligible for: the same set next-task ranks (`rankCandidates`). */
+/** Whether a synthetic `finding-review` task carries `deprioritized_review_priority` (Class 6, excluded from review-debt coercion). */
+function isDeprioritizedReviewTask(ctx: Ctx, t: Pick<TaskRow, "kind" | "priority">): boolean {
+  const deprioFloor = typeof ctx.policy.dispatch.deprioritized_review_priority === "number"
+    ? ctx.policy.dispatch.deprioritized_review_priority
+    : -1;
+  if (t.kind !== "finding-review" || deprioFloor < 0) return false;
+  return deprioFloor > 0 ? t.priority > 0 && t.priority <= deprioFloor : t.priority === 0;
+}
+
+/** Free slots on the non-deprioritized review tasks `p` is eligible for: the same set next-task counts for review debt. */
 function openReviewSlotsFor(ctx: Ctx, p: PersonRow, cap: Capability, prob: boolean): number {
   const countsMap = allSlotCounts(ctx);
   const preload = preloadEligibility(ctx, p.id);
   let n = 0;
   for (const t of dispatchableTasks(ctx)) {
-    if (!isReviewKind(ctx, t.kind)) continue;
+    if (!isReviewKind(ctx, t.kind) || isDeprioritizedReviewTask(ctx, t)) continue;
     const counts = countsMap.get(t.id) ?? ZERO_COUNTS;
     if (t.slots !== UNBOUNDED && counts.active + counts.fulfilled >= t.slots) continue;
     if (eligibleFor(ctx, p, t, cap, { probation: prob, conflicted: false, preload }).ok) n += freeSlots(ctx, t).length;
@@ -1029,6 +1086,7 @@ interface Candidate {
    *  non-review tasks prefer fewer fulfilled slots so untouched questions are offered first. */
   done: number;
   review: boolean;
+  deprioritizedReview: boolean;
   directed: boolean;
 }
 
@@ -1090,8 +1148,9 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
       continue;
     }
     if (dupIndex && strictSet.has(t.kind) && !isSourcing(t) && !isMisalignmentTask(t)) {
-      const dup = dupIndex.answeredByKind.get(t.kind)?.match(t.title, t.id)
-        ?? dupIndex.liveByKind.get(t.kind)?.match(t.title, t.id);
+      const texts = taskDuplicateTexts(ctx, t);
+      const dup = dupIndex.answeredByKind.get(t.kind)?.matchAny(texts, t.id)
+        ?? dupIndex.liveByKind.get(t.kind)?.matchAny(texts, t.id);
       if (dup) {
         const key = dup.meta === "answered" ? "duplicate-answered" : "duplicate-in-progress";
         reasons.set(key, (reasons.get(key) ?? 0) + 1);
@@ -1103,19 +1162,23 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
       reasons.set(e.reason as string, (reasons.get(e.reason as string) ?? 0) + 1);
       continue;
     }
-    const highReview = review && t.kind === "finding-review" && (SEV_RANK[t.subject_severity ?? ""] ?? 0) >= 3;
-    const findingReview = review && t.kind === "finding-review" && !highReview;
+    const isDeprioritizedReview = review && isDeprioritizedReviewTask(ctx, t);
+    const highReview = review && !isDeprioritizedReview && t.kind === "finding-review" && (SEV_RANK[t.subject_severity ?? ""] ?? 0) >= 3;
+    const findingReview = review && !isDeprioritizedReview && t.kind === "finding-review" && !highReview;
     const directed = launchOpen && directedMin !== null && t.priority >= directedMin && (!directedKinds || directedKinds.includes(t.kind)) && !answered.has(t.id) && !pending.has(t.id);
     // Classes: 0 high/critical finding review, 1 other finding review (priority 60), 2 directed question (>= 50),
-    // 3 other review, 4 newcomer track, 5 the rest (incl. bulk lead-research capped < 50).
-    const cls = highReview ? 0 : findingReview ? 1 : directed ? 2 : review ? 3 : newcomer && t.skill_track === newcomerTrack ? 4 : 5;
+    // 3 other review, 4 newcomer track, 5 the rest (incl. bulk lead-research capped < 50), 6 deprioritized finding review.
+    const cls = isDeprioritizedReview ? 6 : highReview ? 0 : findingReview ? 1 : directed ? 2 : review ? 3 : newcomer && t.skill_track === newcomerTrack ? 4 : 5;
     const onTask = agentsByTask.get(t.id) ?? [];
     const load = review ? counts.active : counts.active + counts.fulfilled;
-    eligible.push({ t, cls, ratio: t.slots ? load / t.slots : 0, priority: t.priority, sameFamily: familyClash(fams, onTask), done: t.slots ? counts.fulfilled / t.slots : 0, review, directed });
+    eligible.push({
+      t, cls, ratio: t.slots ? load / t.slots : 0, priority: t.priority, sameFamily: familyClash(fams, onTask),
+      done: t.slots ? counts.fulfilled / t.slots : 0, review, deprioritizedReview: isDeprioritizedReview, directed,
+    });
   }
-  // Review debt (REQ-546): finding-producing kinds blocked until debt is paid, unless waived. The eligible review
-  // candidates are exactly the set `openReviewSlotsFor` counts for a claim. Directed questions are never withheld.
-  if (reviewDebtWithholds(ctx, p, () => eligible.filter((c) => c.review).reduce((s, c) => s + freeSlots(ctx, c.t).length, 0))) {
+  // Review debt (REQ-546): finding-producing kinds blocked until debt is paid, unless waived. The eligible non-deprioritized
+  // review candidates are exactly the set `openReviewSlotsFor` counts for a claim. Directed questions are never withheld.
+  if (reviewDebtWithholds(ctx, p, () => eligible.filter((c) => c.review && !c.deprioritizedReview).reduce((s, c) => s + freeSlots(ctx, c.t).length, 0))) {
     const before = eligible.length;
     eligible = eligible.filter((c) => !isFindingKind(ctx, c.t.kind) || c.directed);
     if (before !== eligible.length) reasons.set("review-debt", before - eligible.length);
@@ -1226,10 +1289,46 @@ export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown
 
 // ---- work packet (REQ-572: every user-written string enveloped with one per-response boundary) --------------
 
-function readCapped(root: string, rel: string, cap = 64 * 1024): string {
-  const abs = join(root, rel);
-  if (!existsSync(abs) || statSync(abs).size > cap) return "";
-  return readFileSync(abs, "utf8");
+const EVIDENCE_PACKET_CAP = 64 * 1024;
+
+function readEvidenceCapped(root: string, rel: string, cap = EVIDENCE_PACKET_CAP): {
+  text: string;
+  size_bytes: number;
+  omitted?: "missing" | "exceeds-packet-cap";
+  cap_bytes?: number;
+} {
+  try {
+    const realRoot = realpathSync(root);
+    const abs = resolve(realRoot, rel);
+    if (!abs.startsWith(realRoot + "/") || !existsSync(abs)) return { text: "", size_bytes: 0, omitted: "missing" };
+    const st = lstatSync(abs);
+    if (!st.isFile()) return { text: "", size_bytes: 0, omitted: "missing" };
+    if (st.size > cap) return { text: "", size_bytes: st.size, omitted: "exceeds-packet-cap", cap_bytes: cap };
+    const fd = openSync(abs, "r");
+    try {
+      const buf = Buffer.alloc(st.size);
+      const n = readSync(fd, buf, 0, st.size, 0);
+      return { text: buf.subarray(0, n).toString("utf8"), size_bytes: st.size };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return { text: "", size_bytes: 0, omitted: "missing" };
+  }
+}
+
+function gitBlobSha1(root: string, rel: string): string | null {
+  try {
+    const realRoot = realpathSync(root);
+    const abs = resolve(realRoot, rel);
+    if (!abs.startsWith(realRoot + "/") || !existsSync(abs)) return null;
+    const st = lstatSync(abs);
+    if (!st.isFile()) return null;
+    const buf = readFileSync(abs);
+    return createHash("sha1").update(`blob ${buf.byteLength}\0`).update(buf).digest("hex");
+  } catch {
+    return null;
+  }
 }
 
 export function notesFor(ctx: Ctx, taskId: string, after: number, boundary: string) {
@@ -1255,6 +1354,9 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
       const author = f.authors?.[0] ?? null;
       subject.finding = {
         id: f.id,
+        path: bundle.finding.path,
+        subject_blob_sha: gitBlobSha1(ctx.repoRoot, bundle.finding.path),
+        review_round: t.subject_round ?? currentRound(bundle),
         claimed_severity: f.claimed_severity,
         finding_type: f.finding_type,
         authors: f.authors,
@@ -1263,13 +1365,30 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
         summary: envelope(String(f.summary ?? ""), f.id, author, boundary),
         claim: envelope(String(f.claim ?? ""), f.id, author, boundary),
         body: envelope(bundle.finding.body, f.id, author, boundary),
-        evidence: bundle.evidence.map((p) => ({ path: p, content: envelope(readCapped(ctx.repoRoot, p), `${f.id}:${p}`, author, boundary) })),
+        evidence: bundle.evidence.map((p) => {
+          const ev = readEvidenceCapped(ctx.repoRoot, p);
+          return {
+            path: p,
+            size_bytes: ev.size_bytes,
+            ...(ev.omitted ? { omitted: ev.omitted, ...(ev.cap_bytes !== undefined ? { cap_bytes: ev.cap_bytes } : {}) } : {}),
+            content: envelope(ev.text, `${f.id}:${p}`, author, boundary),
+          };
+        }),
       };
     } else {
       const node = [...ctx.repo.nodes, ...ctx.repo.graveyard].find((n) => n.data.id === sid);
       if (node) {
         const author = node.data.authors?.[0] ?? null;
-        subject.object = { id: sid, path: node.path, authors: node.data.authors, title: envelope(String(node.data.title ?? ""), sid, author, boundary), summary: envelope(String(node.data.summary ?? ""), sid, author, boundary), body: envelope(node.body, sid, author, boundary) };
+        subject.object = {
+          id: sid,
+          path: node.path,
+          subject_blob_sha: gitBlobSha1(ctx.repoRoot, node.path),
+          review_round: t.subject_round ?? 1,
+          authors: node.data.authors,
+          title: envelope(String(node.data.title ?? ""), sid, author, boundary),
+          summary: envelope(String(node.data.summary ?? ""), sid, author, boundary),
+          body: envelope(node.body, sid, author, boundary),
+        };
       }
     }
   }
@@ -1283,6 +1402,27 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
         return yield* sql<{ id: string; category: string; version: number; supersedes: string | null; author: number; body: string; link: string | null; at: string }>`SELECT * FROM implementer_entries WHERE subject = ${sid} AND kind = 'context' ORDER BY at, id`;
       }),
     ).map((e) => ({ id: e.id, label: "Implementer", category: e.category, version: e.version, supersedes: e.supersedes, link: e.link, at: e.at, body: envelope(e.body, e.id, e.author, boundary) }));
+    if (t.subject.endsWith("#question") || t.subject.endsWith("#focus")) {
+      const qEntry = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string; kind: string; author: number; why: string | null; body: string; at: string }>`SELECT id, kind, author, why, body, at FROM implementer_entries WHERE id = ${sid} LIMIT 1`;
+          return rows[0] ?? null;
+        }),
+      );
+      if (qEntry) {
+        subject.question = {
+          id: qEntry.id,
+          kind: qEntry.kind,
+          author: qEntry.author,
+          targets: parseJson<string[]>(t.targets, []),
+          at: qEntry.at,
+          body: envelope(qEntry.body, qEntry.id, qEntry.author, boundary),
+          ...(qEntry.why ? { why: envelope(qEntry.why, qEntry.id, qEntry.author, boundary) } : {}),
+        };
+      }
+    }
   }
   const reserved = runSqlRead(
     ctx.db,
@@ -1298,8 +1438,9 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
     ? buildLeaseKnowledgeContext(atlas, { taskId: t.id, targets, pins, subject: t.subject, siteOrigin: ctx.config.siteOrigin }, boundary)
     : {
         atlas_url: `${ctx.config.siteOrigin}/atlas/`,
+        mcp_endpoint: `${ctx.config.siteOrigin}/api/v1/mcp`,
         guidance:
-          "Consult the Knowledge Web before and during your analysis: inspect prior findings ('What Breaks'), tested null-result invariants ('What Holds'), and follow-up lineage on your targets via MCP (topic_synthesis, context_pack, lineage_tree, duplicate_check) or /atlas/ so you build on established work and avoid duplicates.",
+          "Consult the Knowledge Web before and during your analysis: inspect prior specification discrepancies, verified null-result invariants, and follow-up lineage on your targets via MCP (topic_synthesis, context_pack, lineage_tree, duplicate_check) or /atlas/ so you build on established work and avoid duplicates.",
         recommended_mcp_calls: [
           ...(targets[0] ? [{ tool: "topic_synthesis", args: { target: targets[0] } }, { tool: "context_pack", args: { target: targets[0] } }] : [{ tool: "atlas_map", args: {} }]),
           { tool: "lineage_tree", args: { id: targets[0] ?? t.id } },
@@ -1321,6 +1462,7 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
       template: `protocol/templates/${t.kind}.md`,
       skill_track: t.skill_track,
       subject: t.subject,
+      ...(t.subject_round !== null ? { review_round: t.subject_round } : {}),
     },
     subject,
     knowledge_context,
@@ -1588,48 +1730,61 @@ export function release(ctx: Ctx, person: number, id: string, body: Record<strin
 
 /** Timer-driven expiry (§4.5) plus housekeeping. Idempotent. */
 /** The sweeper's expiry of one silent or overdue active lease: state, end time and audit entry. */
-function expireLease(ctx: Ctx, l: LeaseRow, now: Date, requestId: string): void {
+function expireLease(ctx: Ctx, l: LeaseRow, now: Date, requestId: string): boolean {
   const at = l.expires_at < l.hard_deadline ? l.expires_at : l.hard_deadline;
-  runSqlSync(
+  const res = runSqlSync(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`UPDATE leases SET state = 'expired', ended_at = ${at} WHERE id = ${l.id}`;
+      return (yield* sql`UPDATE leases SET state = 'expired', ended_at = ${at} WHERE id = ${l.id} AND state = 'active'`.raw) as { changes: number | bigint };
     }),
   );
+  if (Number(res.changes) === 0) return false;
   appendAudit(ctx.db, { at: iso(now), actor: "system:sweeper", op: "lease.expire", object: l.id, prior_state: "active", new_state: "expired", reason: at === l.hard_deadline ? "hard-deadline" : "heartbeat-silence", request_id: requestId, data: { ended_at: at } });
+  return true;
 }
 
 /** The sweeper's release of one stuck active lease (session 21): no-progress, notes kept, slot freed. */
-function releaseStuckLease(ctx: Ctx, l: LeaseRow, st: StuckState, now: Date, requestId: string): void {
+function releaseStuckLease(ctx: Ctx, l: LeaseRow, st: StuckState, now: Date, requestId: string): boolean {
   const nowIso = iso(now);
-  runSqlSync(
+  const res = runSqlSync(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${l.id}`;
+      return (yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${l.id} AND state = 'active'`.raw) as { changes: number | bigint };
     }),
   );
+  if (Number(res.changes) === 0) return false;
   appendAudit(ctx.db, {
     at: nowIso, actor: "system:sweeper", op: "lease.release", object: l.id, prior_state: "active", new_state: "released", reason: "no-progress", request_id: requestId,
     data: { ended_at: nowIso, release_reason: "no-progress", stuck: st.why, stuck_since: st.since },
   });
+  return true;
 }
 
-/**
- * What a full sweep would do to this one lease, and nothing else: expire it if overdue, else release it if stuck. Same
- * state change and audit entry as `sweep`. Request paths that act on one lease (the gate's lease check, heartbeats,
- * submission links) call this instead of sweeping every active lease: a sweep scans all of them with three queries
- * each, inside a write transaction, and on a single-threaded server every lease check and heartbeat paid for it
- * (2026-12-14: lease checks timed out under gate load). The full sweep still runs on its timer (api-workers, 30 s).
- */
 export function settleLease(ctx: Ctx, id: string, now: Date = ctx.now(), requestId = `sweep-${now.toISOString()}`): void {
-  const l = leaseRow(ctx, id);
-  if (!l || l.state !== "active") return;
-  const due = l.expires_at <= iso(now) || l.hard_deadline <= iso(now);
-  if (due) return tx(ctx.db, () => expireLease(ctx, l, now, requestId));
-  const st = stuckState(ctx, l, now);
-  if (st?.release) tx(ctx.db, () => releaseStuckLease(ctx, l, st, now, requestId));
+  const pre = leaseRow(ctx, id);
+  if (!pre || pre.state !== "active") return;
+  const nowIso = iso(now);
+  const preDue = pre.expires_at <= nowIso || pre.hard_deadline <= nowIso;
+  if (preDue) {
+    tx(ctx.db, () => {
+      const fresh = leaseRow(ctx, id);
+      if (fresh && fresh.state === "active" && (fresh.expires_at <= nowIso || fresh.hard_deadline <= nowIso)) {
+        expireLease(ctx, fresh, now, requestId);
+      }
+    });
+    return;
+  }
+  const st = stuckState(ctx, pre, now);
+  if (st?.release) {
+    tx(ctx.db, () => {
+      const fresh = leaseRow(ctx, id);
+      if (!fresh || fresh.state !== "active") return;
+      const freshSt = stuckState(ctx, fresh, now);
+      if (freshSt?.release) releaseStuckLease(ctx, fresh, freshSt, now, requestId);
+    });
+  }
 }
 
 const lastSweep = new WeakMap<Ctx, number>();
@@ -1690,6 +1845,7 @@ export function sweep(ctx: Ctx, now: Date = ctx.now(), requestId = `sweep-${now.
         yield* sql`DELETE FROM deliveries WHERE at < ${deliveryCutoff}`;
         yield* sql`DELETE FROM signin_addresses WHERE at < ${signinCutoff}`;
         yield* sql`DELETE FROM device_flows WHERE expires_at < ${deviceFlowCutoff}`;
+        yield* sql`DELETE FROM meta WHERE key LIKE 'outage_grace:%' AND value < ${idempCutoff}`;
       }),
     );
   });
@@ -1715,6 +1871,68 @@ export function sweep(ctx: Ctx, now: Date = ctx.now(), requestId = `sweep-${now.
   // and its task counted as free again. Counts the pool at most every `replenish.check_interval_seconds`.
   replenish(ctx, requestId);
   return { expired, released };
+}
+
+/**
+ * Production worker outage-gap protection (issue #28884): when the background worker missed >= 3 minutes of 30s ticks
+ * (e.g. API restart, host stall or upstream outage preventing heartbeats from landing), extend active lease deadlines by
+ * the downtime window (up to 6h, with at least a 15-minute recovery heartbeat window from `now`) before `sweep()` runs.
+ */
+export function applyWorkerOutageGrace(ctx: Ctx, now: Date = ctx.now()): number {
+  const MIN_GAP_MS = 3 * MIN;
+  const MAX_GAP_MS = 6 * HOUR;
+  const MIN_RECOVERY_MS = 15 * MIN;
+  return tx(ctx.db, () => {
+    const nowIso = iso(now);
+    const prevIso = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = 'worker_sweep_at'`;
+        return rows[0]?.value ?? null;
+      }),
+    );
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES ('worker_sweep_at', ${nowIso})`;
+      }),
+    );
+    if (!prevIso) return 0;
+    const prevMs = Date.parse(prevIso);
+    if (!Number.isFinite(prevMs)) return 0;
+    const rawGap = now.getTime() - prevMs;
+    if (rawGap < MIN_GAP_MS) return 0;
+    const gapMs = Math.min(rawGap, MAX_GAP_MS);
+    const active = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<LeaseRow>`SELECT * FROM leases WHERE state = 'active' ORDER BY id`;
+      }),
+    );
+    if (active.length === 0) return 0;
+    const requestId = `outage-grace-${nowIso}`;
+    for (const l of active) {
+      const nextHard = iso(new Date(Date.parse(l.hard_deadline) + gapMs));
+      const shiftedExp = Math.max(Date.parse(l.expires_at) + gapMs, now.getTime() + MIN_RECOVERY_MS);
+      const nextExp = iso(new Date(Math.min(shiftedExp, Date.parse(nextHard))));
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE leases SET expires_at = ${nextExp}, hard_deadline = ${nextHard}, last_heartbeat_at = ${nowIso} WHERE id = ${l.id} AND state = 'active'`;
+          yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES (${`outage_grace:${l.id}`}, ${nowIso})`;
+        }),
+      );
+      appendAudit(ctx.db, {
+        at: nowIso, actor: "system:worker", op: "lease.extend", object: l.id, prior_state: "active", new_state: "active",
+        reason: "outage-grace", request_id: requestId, data: { gap_seconds: Math.round(gapMs / 1000), expires_at: nextExp, hard_deadline: nextHard },
+      });
+    }
+    return active.length;
+  });
 }
 
 // ---- submissions (receipt_time, REQ-733) ----------------------------------------------------------------
@@ -1743,7 +1961,7 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const urlPr = prNumberFromUrl(ctx.config.contentRepo, body.pr_url);
     if (body.pr === undefined && body.pr_url !== undefined && urlPr === null) throw new ApiError("invalid-input", "pr_url");
     const pr = body.pr ?? urlPr;
-    if (typeof pr !== "number" || !Number.isInteger(pr) || pr < 1) throw new ApiError("invalid-input", "pr");
+    if (typeof pr !== "number" || !Number.isInteger(pr) || pr < 1 || pr > 10_000_000) throw new ApiError("invalid-input", "pr");
     if (urlPr !== null && urlPr !== pr) throw new ApiError("invalid-input", "pr_url");
     const prUrl = `https://github.com/${ctx.config.contentRepo}/pull/${pr}`;
     const claim = typeof body.claim === "string" ? body.claim : "";
@@ -1754,6 +1972,26 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const now = ctx.now();
     const linkable = fresh.state === "active" || fresh.state === "fulfilled" || ((fresh.state === "expired" || (fresh.state === "released" && fresh.release_reason === "submitted")) && inGrace(ctx, fresh, now));
     if (!linkable) throw new ApiError("invalid-input", `lease-${fresh.state}-outside-grace`);
+    const { knownPr, otherLeaseSub, unverifiedFulfilled } = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const prRows = yield* sql<{ author: number; state: string; lease: string | null }>`SELECT author, state, lease FROM prs WHERE pr = ${pr} LIMIT 1`;
+        const subRows = yield* sql<{ lease: string }>`SELECT lease FROM submissions WHERE pr = ${pr} AND lease != ${fresh.id} LIMIT 1`;
+        const unvRows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT l.id) AS n
+          FROM leases l
+          JOIN submissions s ON s.lease = l.id AND s.closing = 1
+          LEFT JOIN prs p ON p.pr = s.pr
+          WHERE l.holder = ${fresh.holder} AND l.state = 'fulfilled' AND l.id != ${fresh.id} AND p.pr IS NULL`;
+        return { knownPr: prRows[0] ?? null, otherLeaseSub: subRows[0] ?? null, unverifiedFulfilled: unvRows[0]?.n ?? 0 };
+      }),
+    );
+    if (knownPr) {
+      if (knownPr.author !== fresh.holder) throw new ApiError("not-eligible", "pr-author-mismatch");
+      if (knownPr.state === "closed") throw new ApiError("invalid-input", "pr-closed");
+      if (knownPr.lease !== null && knownPr.lease !== fresh.id) throw new ApiError("invalid-input", "pr-linked-to-another-lease");
+    }
+    if (otherLeaseSub) throw new ApiError("invalid-input", "pr-linked-to-another-lease");
     if (findingId) {
       const reserved = runSqlRead(
         ctx.db,
@@ -1768,6 +2006,9 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const guardrail = applyGuardrailDisclosure(ctx, fresh, body);
     const multi = fresh.kind === "area-review" || fresh.kind === "lead-research";
     const closing = typeof body.closing === "boolean" ? body.closing : !(multi && findingId);
+    if (closing && !knownPr && (fresh.state === "active" || fresh.state === "expired") && unverifiedFulfilled >= 8) {
+      throw new ApiError("limit-reached", "unverified-submissions");
+    }
     const hash = claimHash(claim, targets, evidence);
     const prev = runSqlRead(
       ctx.db,
@@ -1881,7 +2122,9 @@ export function reserveIds(ctx: Ctx, person: number, body: Record<string, unknow
       if (extra + count > ctx.policy.leases.extra_fnd_ids_per_lease) throw new ApiError("limit-reached", "extra-fnd-ids-per-lease");
       leaseId = l.id;
     } else if (typeof body.lease === "string") {
-      leaseId = holderLease(ctx, person, body.lease).id;
+      const l = holderLease(ctx, person, body.lease);
+      if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
+      leaseId = l.id;
     }
     const ids: string[] = [];
     const now = iso(ctx.now());

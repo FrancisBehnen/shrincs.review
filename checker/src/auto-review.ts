@@ -140,19 +140,24 @@ export function parseAutoReviewOutput(text: string, kind: AutoReviewKind, citati
   if (typeof o.confidence !== "number" || !Number.isFinite(o.confidence) || o.confidence < 0 || o.confidence > 1) return { ok: false, error: "confidence" };
   if (!Array.isArray(o.citations)) return { ok: false, error: "citations" };
   const known = new Set(citations.map((c) => `${c.pin}\u0000${c.path}`));
+  const seenCit = new Set<string>();
   const cits: AutoReviewCitation[] = [];
   for (const c of o.citations as unknown[]) {
     if (typeof c !== "object" || c === null) return { ok: false, error: "citation" };
     const r = c as Record<string, unknown>;
     if (typeof r.pin !== "string" || typeof r.path !== "string" || !CITATION_CHECKS.includes(r.check as CitationCheck)) return { ok: false, error: "citation fields" };
-    if (!known.has(`${r.pin}\u0000${r.path}`)) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
+    const citKey = `${r.pin}\u0000${r.path}`;
+    if (!known.has(citKey)) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
+    if (seenCit.has(citKey)) return { ok: false, error: `duplicate citation ${r.pin} ${r.path}` };
+    seenCit.add(citKey);
     cits.push({ pin: r.pin, path: r.path, ...(typeof r.lines === "string" ? { lines: r.lines } : {}), check: r.check as CitationCheck, ...(typeof r.note === "string" ? { note: r.note.slice(0, 500) } : {}) });
   }
   // Every cited excerpt must be judged.
   for (const c of citations) if (!cits.some((x) => x.pin === c.pin && x.path === c.path)) return { ok: false, error: `citation ${c.pin} ${c.path} not judged` };
   let dup: string | null = null;
   if (o.duplicate_of !== null && o.duplicate_of !== undefined) {
-    if (typeof o.duplicate_of !== "string" || !/^FND-\d{6}$/.test(o.duplicate_of)) return { ok: false, error: "duplicate_of" };
+    if (typeof o.duplicate_of !== "string" || !/^FND-\d{6,}$/.test(o.duplicate_of)) return { ok: false, error: "duplicate_of" };
+    if (verdict !== "duplicate") return { ok: false, error: "duplicate_of is only valid when verdict is duplicate" };
     dup = o.duplicate_of;
   }
   if (verdict === "duplicate" && !dup) return { ok: false, error: "duplicate verdict needs duplicate_of" };
@@ -170,7 +175,7 @@ Method:
 1. Verify every citation: compare what the record says the cited excerpt says with the excerpt text provided (fetched at the pinned commit). Mark each citation "supports", "contradicts" or "not-found" (excerpt missing, out of range, or does not contain what is claimed).
 2. Reproduce the claim's reasoning step by step against the source excerpts. A claim that does not follow from the cited sources is "invalid" or "needs-info" (when it might be right but the record lacks what is needed to check it).
 3. Duplicates: if one of the listed existing findings makes the same claim about the same target, the verdict is "duplicate" with duplicate_of set to its ID. Only earlier findings are listed; a finding is never a duplicate of a later one.
-4. Scope: claims outside the severity policy's scope (including its out_of_scope list) are "out-of-scope".
+4. Scope: claims matching out_of_scope (or targeting unrelated third-party software outside the pinned SHRINCS baseline) are "out-of-scope". in_launch_scope lists priority focus areas, not an exhaustive allowlist: valid informational, low, or higher findings on pinned SHRINCS specifications, proofs, and in-scope implementations are in scope even when outside those priority topics.
 5. Severity (findings only, when valid): judge it yourself with the severity policy below; do not copy the claimed severity.
 6. Plain writing (findings only): the record must be readable by someone who knows the cited sources and nothing about this project. Check its title, summary, claim and opening sections for terms that appear neither in the provided excerpts nor with a definition in the record (coined names, project identifiers used as if the reader knew them). If such terms keep you from checking the claim, the verdict is "needs-info". In every case where you find any, begin the reasoning with "Unclear terms: " followed by the terms, then continue.
 7. proof_related: true when the record depends on a formal proof (Lean, Rocq or another proof development), or claims that a proof is wrong, incomplete or does not represent the specification or code; otherwise false. Such a record is decided only after a prover checks it; your verdict is advisory.

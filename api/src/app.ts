@@ -41,7 +41,7 @@ const CACHE_MAX = 2_000;
 export const CACHE_MAX_BYTES = 256 * 1024 * 1024;
 /** Query parameters each cached public read uses; anything else is left out of the cache key (and ignored by handlers). */
 const CACHE_PARAMS_BY_PATH = new Map<string, readonly string[]>([
-  ["/api/v1/tasks", ["kind", "state"]],
+  ["/api/v1/tasks", ["claimable", "kind", "state"]],
   ["/api/v1/audit", ["after", "limit", "object", "op"]],
   ["/api/v1/misalignments", ["state"]],
 ]);
@@ -349,6 +349,9 @@ export function createApp(deps: Deps): App {
       parsed = JSON.parse(body.success);
     } catch {
       return rpcError(400, -32700, "parse error: body must be JSON");
+    }
+    if (Array.isArray(parsed)) {
+      return rpcError(400, -32600, "invalid request: JSON-RPC batch arrays are not supported");
     }
     // ask_question and report_bug write only with a bearer (agent session); cookies are not accepted here.
     const mcpAuth = authenticate(ctx, c.headers.authorization, undefined);
