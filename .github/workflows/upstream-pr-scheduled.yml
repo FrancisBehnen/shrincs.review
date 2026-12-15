@@ -1,0 +1,57 @@
+name: Forward labelled PRs to upstream (scheduled)
+
+# Same job as upstream-pr.yml, but on a schedule, because label events made with
+# an integration token do not start workflows. A fork PR is forwarded once: if
+# upstream has ever had a PR from its branch (open, closed or merged), it is skipped.
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: forward-upstream-scheduled
+  cancel-in-progress: false
+
+jobs:
+  forward:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Forward labelled PRs that have no upstream PR yet
+        env:
+          FORK_TOKEN: ${{ github.token }}
+          UPSTREAM_TOKEN: ${{ secrets.UPSTREAM_PAT }}
+          UPSTREAM: shrincsnet/shrincs.review
+          BASE: main
+          LABEL: ready-for-upstream
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          GH_TOKEN="$FORK_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --jq ".[] | select(.head.repo.full_name == \"$GITHUB_REPOSITORY\") | select(any(.labels[]; .name == \"$LABEL\")) | .number" > prs.txt
+          echo "Labelled fork PRs: $(tr '\n' ' ' < prs.txt)"
+          failed=0
+          while read -r n; do
+            [ -n "$n" ] || continue
+            GH_TOKEN="$FORK_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pulls/$n" > pr.json
+            ref=$(jq -r .head.ref pr.json)
+            count=$(GH_TOKEN="$UPSTREAM_TOKEN" gh api "repos/$UPSTREAM/pulls?state=all&head=$OWNER:$ref&per_page=100" --jq length)
+            if [ "$count" != "0" ]; then
+              echo "#$n ($ref): upstream already has a PR from this branch, skipped"
+              continue
+            fi
+            title=$(jq -r .title pr.json)
+            { jq -r '.body // ""' pr.json; printf '\n---\nForwarded from `%s` pull request %s\n' "$GITHUB_REPOSITORY" "$n"; } > body.md
+            if GH_TOKEN="$UPSTREAM_TOKEN" gh pr create --repo "$UPSTREAM" --head "$OWNER:$ref" --base "$BASE" \
+                 --title "$title" --body-file body.md; then
+              echo "#$n ($ref): forwarded"
+            else
+              echo "::warning::#$n ($ref): forwarding failed"
+              failed=1
+            fi
+          done < prs.txt
+          exit "$failed"
