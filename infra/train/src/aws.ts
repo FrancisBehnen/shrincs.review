@@ -101,6 +101,7 @@ export const SqsMessage = Schema.Struct({
   MessageId: Schema.String,
   ReceiptHandle: Schema.String,
   Body: Schema.String,
+  Attributes: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 });
 export interface SqsMessage extends Schema.Schema.Type<typeof SqsMessage> {}
 
@@ -282,7 +283,12 @@ export const layer = (options: AwsOptions) =>
           `sqs.${options.region}.amazonaws.com`,
           "AmazonSQS.ReceiveMessage",
           "1.0",
-          { QueueUrl: queueUrl, WaitTimeSeconds: waitSeconds, MaxNumberOfMessages: max },
+          {
+            QueueUrl: queueUrl,
+            WaitTimeSeconds: waitSeconds,
+            MaxNumberOfMessages: max,
+            MessageSystemAttributeNames: ["SentTimestamp"],
+          },
         );
         return yield* decodeSqsReceive(raw).pipe(
           Effect.mapError((cause) => new AwsDecodeError({ target: "AmazonSQS.ReceiveMessage", cause })),
@@ -290,17 +296,22 @@ export const layer = (options: AwsOptions) =>
       });
 
       const sqsDelete = Effect.fn("TrainAws.sqsDelete")(function* (queueUrl: string, receipts: readonly string[]) {
-        if (!receipts.length) return;
-        yield* json<unknown>(
-          "sqs",
-          `sqs.${options.region}.amazonaws.com`,
-          "AmazonSQS.DeleteMessageBatch",
-          "1.0",
-          {
-            QueueUrl: queueUrl,
-            Entries: receipts.map((r, i) => ({ Id: String(i), ReceiptHandle: r })),
-          },
-        );
+        // DeleteMessageBatch takes at most 10 entries. A failed entry is only logged: the messages are idempotent
+        // wake-ups, and SQS redelivers them.
+        for (let start = 0; start < receipts.length; start += 10) {
+          const res = yield* json<{ readonly Failed?: unknown }>(
+            "sqs",
+            `sqs.${options.region}.amazonaws.com`,
+            "AmazonSQS.DeleteMessageBatch",
+            "1.0",
+            {
+              QueueUrl: queueUrl,
+              Entries: receipts.slice(start, start + 10).map((r, i) => ({ Id: String(i), ReceiptHandle: r })),
+            },
+          );
+          const failed = Array.isArray(res.Failed) ? res.Failed.length : 0;
+          if (failed) yield* Effect.logWarning("train.events-delete-failed").pipe(Effect.annotateLogs({ failed }));
+        }
       });
 
       const ddb = Effect.fn("TrainAws.ddb")(function* <T>(op: DdbOp, payload: unknown) {
@@ -310,5 +321,22 @@ export const layer = (options: AwsOptions) =>
       return Service.of({ region: options.region, request, json, invoke, sqsReceive, sqsDelete, ddb });
     }),
   );
+
+const notStubbed = (method: string) => () => Effect.die(new Error(`TrainAws.${method} not stubbed`));
+
+/** A TrainAws for tests: every method not in `overrides` dies naming itself. Region defaults to us-east-1. */
+export const make = (overrides: Partial<Interface> = {}): Interface =>
+  Service.of({
+    region: "us-east-1",
+    request: notStubbed("request"),
+    json: notStubbed("json"),
+    invoke: notStubbed("invoke"),
+    sqsReceive: notStubbed("sqsReceive"),
+    sqsDelete: notStubbed("sqsDelete"),
+    ddb: notStubbed("ddb"),
+    ...overrides,
+  });
+
+export const testLayer = (overrides: Partial<Interface> = {}) => Layer.succeed(Service, make(overrides));
 
 export * as TrainAws from "./aws.ts";

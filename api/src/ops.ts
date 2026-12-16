@@ -1,6 +1,6 @@
 // Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 import { applyResult } from "./autoreview.ts";
-import type { LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
+import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -12,7 +12,7 @@ import type { Ctx } from "./context.ts";
 import { deleteControl, getControl, setControl } from "./controls.ts";
 import { tx } from "./db.ts";
 import { releaseOnClose } from "./internal.ts";
-import { inGrace, leasePublic, leaseRow, linkSubmission, type LeaseRow } from "./leases.ts";
+import { inGrace, leasePublic, leaseRow, linkSubmission, voidForeignSubmissions, type LeaseRow } from "./leases.ts";
 import { standing } from "./onboarding.ts";
 import { effectiveTier, isBadge, isMaintainer, limits, personRow, publicImplementer, refreshTier, requirePerson, syncException, throughput, tierException } from "./people.ts";
 import { closedAsDecided, importRepo, recordReviewHistory, retiredAsAnswered, settleAnswered } from "./tasks.ts";
@@ -211,6 +211,9 @@ export function myLedger(ctx: Ctx, person: number): Record<string, unknown> {
 
 // ---- reports (REQ-556, REQ-573) -------------------------------------------------------------------------
 
+/** Reports a day (UTC), as for bug reports: every report stays in the database, the audit log and its exports. */
+export const REPORT_LIMITS = { perPersonPerDay: 25, globalPerDay: 500 };
+
 export function report(ctx: Ctx, person: number, kind: "prior-work" | "content-concern", body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   // protocol.txt 5.7 sends "lease_id" and 9.3 sends "object_id"; "object" is the original name. All are accepted.
   const object = aliased(body, ["object", "object_id", "lease_id"]);
@@ -224,6 +227,17 @@ export function report(ctx: Ctx, person: number, kind: "prior-work" | "content-c
   return tx(ctx.db, () => {
     requirePerson(ctx, person);
     const now = iso(ctx.now());
+    const day = utcDay(now);
+    const today = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ mine: number | null; n: number }>`SELECT SUM(reporter = ${person}) AS mine, COUNT(*) AS n FROM reports WHERE at >= ${day}`;
+        return { mine: Number(rows[0]?.mine ?? 0), all: Number(rows[0]?.n ?? 0) };
+      }),
+    );
+    if (today.mine >= REPORT_LIMITS.perPersonPerDay) throw new ApiError("limit-reached", "reports-per-person-per-day");
+    if (today.all >= REPORT_LIMITS.globalPerDay) throw new ApiError("limit-reached", "reports-per-day");
     const id = `RPT-${randomToken(8)}`;
     runSqlSync(
       ctx.db,
@@ -389,7 +403,7 @@ export function approveRunner(ctx: Ctx, person: number, pr: number, body: Record
   });
 }
 
-const CONTROL_ACTIONS = ["pause", "resume", "mode", "cap", "uncap", "redact", "flag-cluster", "unflag-cluster", "suspend", "unsuspend", "reimport", "throughput", "implementer-reserve", "verify-fixed", "question-review"] as const;
+const CONTROL_ACTIONS = ["pause", "resume", "mode", "cap", "uncap", "redact", "flag-cluster", "unflag-cluster", "suspend", "unsuspend", "reimport", "throughput", "clear-lease-penalty", "implementer-reserve", "verify-fixed", "question-review"] as const;
 
 /** Operator actor names for the host CLI path (ADR 0030), e.g. `operator:ssm`. */
 export const OPERATOR_ACTOR_RE = /^operator:[a-z0-9][a-z0-9-]{0,31}$/;
@@ -456,7 +470,7 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
       case "cap": {
         const scope = body.scope;
         const leases = body.leases;
-        if (typeof scope !== "string" || !/^(tier:(T[0-3]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
+        if (typeof scope !== "string" || !/^(tier:(T[0-5]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
         if (typeof leases !== "number" || !Number.isInteger(leases) || leases < 0) throw new ApiError("invalid-input", "leases");
         setControl(ctx, `cap:${scope}`, { leases }, reason, by);
         audit(scope, null, String(leases), { leases });
@@ -464,7 +478,7 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
       }
       case "uncap": {
         const scope = body.scope;
-        if (typeof scope !== "string" || !/^(tier:(T[0-3]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
+        if (typeof scope !== "string" || !/^(tier:(T[0-5]|E|M)|person:\d+)$/.test(scope)) throw new ApiError("invalid-input", "scope: tier:<T> | person:<id>");
         deleteControl(ctx, `cap:${scope}`);
         audit(scope, "capped", "default");
         return { action, scope };
@@ -489,6 +503,34 @@ export function control(ctx: Ctx, actor: number | string, body: Record<string, u
         setControl(ctx, `throughput:${target}`, { profile, expires, reason, by }, reason, by);
         audit(`u${target}`, priorLabel, `${profile} until ${expires}`, { profile, expires, days });
         return { action, person: target, profile, expires };
+      }
+      case "clear-lease-penalty": {
+        // Early lift of hoarding `lease_penalty` (and any active review cooldown) without altering historical leases.
+        const target = body.person;
+        if (typeof target !== "number" || !Number.isInteger(target) || target <= 0) throw new ApiError("invalid-input", "person");
+        const prior = getControl<{ since?: string }>(ctx, `penalty-reset:${target}`)?.value;
+        const priorLabel = prior?.since ? `reset:${prior.since}` : "none";
+        const cooldownRow = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ cooldown_until: string | null }>`SELECT cooldown_until FROM people WHERE id = ${target}`;
+            return rows[0];
+          }),
+        );
+        const clearedCooldown = Boolean(cooldownRow?.cooldown_until);
+        setControl(ctx, `penalty-reset:${target}`, { since: now }, reason, by);
+        if (clearedCooldown) {
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`UPDATE people SET cooldown_until = NULL WHERE id = ${target}`;
+            }),
+          );
+        }
+        audit(`u${target}`, priorLabel, `reset:${now}`, { person: target, since: now, cleared_cooldown: clearedCooldown });
+        return { action, person: target, since: now, cleared_cooldown: clearedCooldown };
       }
       case "suspend": {
         const target = body.person;
@@ -660,9 +702,13 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     case "pr.synchronized": {
       const pr = num(ev.pr, "pr");
       const author = num(ev.author, "author");
-      const lease = typeof ev.lease === "string" ? ev.lease : null;
+      const named = typeof ev.lease === "string" ? ev.lease : null;
       const failing = ev.checks === "failing";
       return tx(ctx.db, () => {
+        // The lease comes from the head branch name, which anyone can choose. Record it only when the PR author
+        // holds it: otherwise a fork PR on `t/<task>/<someone else's lease>` would withhold that task and later let
+        // the sweeper's stale close release the victim's lease.
+        const lease = named && leaseRow(ctx, named)?.holder === author ? named : null;
         // A merged pull request stays merged: a gate run that started before the merge can post its event after
         // `pr.merged`, and that late event must not put the pull request back on the author's attention list, take
         // the task back to awaiting-outcome or reset its intake page (issues 16785, 17658, 20850). GitHub cannot
@@ -687,6 +733,8 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
               failing_since = CASE WHEN ${failingFlag} = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END`;
           }),
         );
+        // Links to this PR from anyone but its author are void, and so is a fulfilment such a link caused.
+        voidForeignSubmissions(ctx, pr, author, requestId, actor);
         const out: Record<string, unknown> = { pr, recorded: true };
         const f = ev.finding as FindingPayload | undefined;
         if (f && ev.submission_gate === "passed") {
@@ -973,16 +1021,32 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
   if (!l) return { lease: q.lease, valid: false, reason: "unknown-lease" };
   const now = ctx.now();
   const grace = (l.state === "expired" || (l.state === "released" && l.release_reason === "submitted")) && inGrace(ctx, l, now);
-  let valid = l.state === "active" || l.state === "fulfilled" || grace;
+  const submittedBeforeExpiry =
+    !grace &&
+    (l.state === "expired" || (l.state === "released" && l.release_reason === "submitted")) &&
+    runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM prs WHERE lease = ${l.id} AND author = ${l.holder} AND state IN ('open', 'closed')
+          UNION
+          SELECT 1 AS x FROM submissions WHERE lease = ${l.id}
+          LIMIT 1`;
+        return rows.length > 0;
+      }),
+    );
+  const effectiveGrace = grace || submittedBeforeExpiry;
+  let valid = l.state === "active" || l.state === "fulfilled" || effectiveGrace;
   let reason = valid ? "ok" : `lease-${l.state}`;
   if (valid && q.holder && Number(q.holder) !== l.holder) {
     valid = false;
     reason = "holder-mismatch";
   }
-  const { reserved, holderTier, holderSuspended, holderReserved } = runSqlRead(
+  const { reserved, holderTier, holderSuspended, holderReserved, subject, subjectRound } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const taskRows = yield* sql<{ subject: string | null; subject_round: number | null }>`SELECT subject, subject_round FROM tasks WHERE id = ${l.task}`;
       const leaseIds = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE lease = ${l.id}`;
       const people = yield* sql<{ tier: string; suspended_reason: string | null }>`SELECT tier, suspended_reason FROM people WHERE id = ${l.holder}`;
       // Issue 1166: the gate checks that each new record's ID was reserved to this lease or its holder.
@@ -992,6 +1056,8 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
         holderTier: people[0]?.tier ?? "T0",
         holderSuspended: Boolean(people[0]?.suspended_reason),
         holderReserved: holderIds.map((r) => r.id),
+        subject: taskRows[0]?.subject ?? null,
+        subjectRound: taskRows[0]?.subject_round ?? null,
       };
     }),
   );
@@ -1003,5 +1069,22 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
     valid = false;
     reason = "finding-id-not-reserved";
   }
-  return { lease: l.id, valid, reason, state: l.state, in_grace: grace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved };
+  return { lease: l.id, valid, reason, state: l.state, in_grace: effectiveGrace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved, subject, subject_round: subjectRound };
+}
+
+/** Issue #36053: IDs reserved to a person under any lease or none (`POST /api/v1/ids/reserve`), for lease-free PRs. */
+export function heldIds(ctx: Ctx, q: { holder?: string }): HeldIdsResult {
+  const holder = Number(q.holder);
+  if (!q.holder || !/^\d+$/.test(q.holder) || !Number.isSafeInteger(holder) || holder <= 0) {
+    throw new ApiError("invalid-input", "holder");
+  }
+  const reserved = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE person = ${holder} ORDER BY id`;
+      return rows.map((r) => r.id);
+    }),
+  );
+  return { holder, reserved_ids: reserved };
 }

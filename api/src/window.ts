@@ -11,7 +11,7 @@
 // and `window.release` records the flags cleared when the window is switched off or a kind leaves it.
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
-import { pickPromotions, windowArea, windowPolicy, type WindowCandidate, type WindowPolicy } from "@shrincs/checker";
+import { bypassWindowCampaignIds, pickPromotions, windowArea, windowPolicy, type WindowCandidate, type WindowPolicy } from "@shrincs/checker";
 import { appendAudit, suppressed, type AuditEntry } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { tx, type Db } from "./db.ts";
@@ -51,12 +51,14 @@ interface Windowable {
   synthetic?: number | null;
   subject?: string | null;
   slots?: number;
+  unwindowed?: boolean;
 }
 
 export const taskWindow = (ctx: Ctx): WindowPolicy => windowPolicy(ctx.policy);
 
-/** Whether the window applies to this task: its kind is listed, it has bounded slots and it is not a sourcing or misalignment task. */
+/** Whether the window applies to this task: its kind is listed, it has bounded slots and it is not a sourcing, misalignment, or direct question task. */
 export function windowed(pol: WindowPolicy, t: Windowable): boolean {
+  if (t.unwindowed) return false;
   const unwindowedSynthetic = t.synthetic === 1 && (!!t.subject?.endsWith(SOURCING_SUFFIX) || !!t.subject?.endsWith(MISALIGNMENT_SUFFIX));
   return pol.enabled && pol.kinds.includes(t.kind) && t.slots !== 0 && !unwindowedSynthetic;
 }
@@ -318,9 +320,21 @@ export function refillWindow(ctx: Ctx, requestId: string, opts: { force?: boolea
           return rows.map((r) => r.id);
         }),
       );
-      out.demoted = demoteAllBut(db, pol.kinds, prProtected.length ? [...kept, ...prProtected] : kept);
+      const bypassCampaigns = [...bypassWindowCampaignIds(ctx.repo?.campaigns)];
+      const campaignProtected = bypassCampaigns.length > 0
+        ? runSqlRead(
+            db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE base_state = 'open' AND backlog = 0 AND campaign IN ${sql.in(bypassCampaigns)} ORDER BY id`;
+              return rows.map((r) => r.id);
+            }),
+          )
+        : [];
+      const protectedIds = [...new Set([...prProtected, ...campaignProtected])];
+      out.demoted = demoteAllBut(db, pol.kinds, protectedIds.length ? [...kept, ...protectedIds] : kept);
       appendAudit(db, { at, actor: "system:window", op: WINDOW_TRIM, object: WINDOW_OBJECT, new_state: String(kept.length), request_id: requestId, reason: "far-more-on-offer-than-size",
-        data: { kinds: pol.kinds, size: pol.size, on_offer_before: areas.length, kept, ...(prProtected.length ? { protected: prProtected } : {}), demoted: out.demoted } });
+        data: { kinds: pol.kinds, size: pol.size, on_offer_before: areas.length, kept, ...(protectedIds.length ? { protected: protectedIds } : {}), demoted: out.demoted } });
       return;
     }
     if (areas.length >= pol.refill_below) return;

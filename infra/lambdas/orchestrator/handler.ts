@@ -50,6 +50,8 @@ export interface OrchestratorDeps {
   now?: () => Date;
   nonce?: string;
   log?: (line: Record<string, unknown>) => void;
+  /** Structured warning events (lowercase dotted names), separate from the `log` pass lines. */
+  warn?: (msg: string, fields: Record<string, unknown>) => void;
 }
 
 export interface RunReport {
@@ -166,7 +168,7 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
   const exec = new PolicyExecutor({ runId, policy, inputs, texts, prPause });
   const guard = new BudgetGuard(deps.ledger, config.limits, now, nonce);
   const shares = Object.fromEntries(Object.entries(policy.sub_passes).map(([k, v]) => [k, v.spend_share])) as Record<SubPass, number>;
-  const gw = new ModelGateway(guard, runId, policy.prices_usd_per_mtok, policy.model_calls.prompt_overhead_tokens, shares);
+  const gw = new ModelGateway(guard, runId, policy.prices_usd_per_mtok, policy.model_calls.prompt_overhead_tokens, shares, deps.warn);
   const knownIds = [...new Set([...goodIntake.map((i) => i.object_id), ...goodGraph.map((g) => g.object_id), ...tasks.map((t) => t.task)])];
   const vocab = labelVocabulary(policy, areas);
   let deferred = 0;
@@ -179,17 +181,22 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
     if (items.length === 0) return [];
     const price = gw.priceFor(provider);
     if (!price) { dropped.push({ stage: "reader", type: "call", reason: "no-price" }); return []; }
-    const plannerWorst = plannerReserve(items.length);
+    // The planner only sees what this one reader call returns, so reserve for one batch, not the whole backlog.
+    const plannerWorst = plannerReserve(Math.min(items.length, policy.model_calls.max_items_per_reader_call));
     const batch: ReaderInput[] = [];
+    let overBudget = false;
     for (const it of items) {
       if (batch.length >= policy.model_calls.max_items_per_reader_call) break;
       const lines = lineCount(envelopeText(it.envelope) ?? "");
-      if (lines > policy.model_calls.max_lines_per_item) { deferred++; continue; }
+      // Oversize items stay out of the batch; the count below defers each skipped item once.
+      if (lines > policy.model_calls.max_lines_per_item) continue;
       const trial = buildReaderRequest([...batch, it], areas, knownIds, policy.model_calls.reader_max_tokens);
-      if (worstCaseMicros(trial, price, policy.model_calls.prompt_overhead_tokens) + plannerWorst > gw.remainingFor(subPass)) continue;
+      if (worstCaseMicros(trial, price, policy.model_calls.prompt_overhead_tokens) + plannerWorst > gw.remainingFor(subPass)) { overBudget = true; continue; }
       batch.push(it);
     }
     deferred += items.length - batch.length;
+    // Make a budget stall visible in the report instead of only a large deferred count.
+    if (batch.length === 0 && overBudget) dropped.push({ stage: "reader", type: "call", reason: "sub-pass-budget" });
     if (batch.length === 0) return [];
     const req = buildReaderRequest(batch, areas, knownIds, policy.model_calls.reader_max_tokens);
     const res = yield* mutation(() => gw.call(provider, subPass, "reader", req));

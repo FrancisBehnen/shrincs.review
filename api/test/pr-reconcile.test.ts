@@ -1,5 +1,6 @@
 // Pull request state checked against GitHub (api/src/pr-reconcile.ts; issues 4539, 16785, 17658, 20850), and merged
 // pull requests that stay merged when a late gate event arrives.
+import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import { GitHubPullReader, PR_RECONCILE, PullReadUnavailable, reconcileCandidates, reconcilePrs, type CheckedAt, type PullState } from "../src/pr-reconcile.ts";
 import { HOUR, MIN } from "../src/util.ts";
@@ -23,15 +24,15 @@ const prRow = (env: TestEnv, pr: number) => env.ctx.db.prepare("SELECT state, fa
 const silent = () => {};
 
 /** GitHub as the test sets it; records what was asked. */
-function github(states: Record<number, PullState | null | Error>) {
+function github(states: Record<number, PullState | null | PullReadUnavailable>) {
   const asked: number[] = [];
   return {
     asked,
-    async pull(pr: number): Promise<PullState | null> {
+    pull(pr: number): Effect.Effect<PullState | null, PullReadUnavailable> {
       asked.push(pr);
       const s = states[pr];
-      if (s instanceof Error) throw s;
-      return s === undefined ? { state: "open", merged: false, merged_at: null } : s;
+      if (s instanceof PullReadUnavailable) return Effect.fail(s);
+      return Effect.succeed(s === undefined ? { state: "open", merged: false, merged_at: null } : s);
     },
   };
 }
@@ -93,16 +94,16 @@ describe("a missed pr.merged or pr.closed is recovered from GitHub", () => {
     expect(reconcileCandidates(env.ctx, new Map())).toEqual([82, 81]);
     expect(reconcileCandidates(env.ctx, new Map(), 1)).toEqual([82]);
     // GitHub refuses the first lookup: nothing changes and the rest of the pass is not spent.
-    const gh = github({ 82: new PullReadUnavailable("HTTP 403"), 81: { state: "closed", merged: true, merged_at: null } });
+    const gh = github({ 82: new PullReadUnavailable({ reason: "HTTP 403" }), 81: { state: "closed", merged: true, merged_at: null } });
     expect(await reconcilePrs(env.ctx, gh, new Map(), undefined, silent)).toEqual({ asked: 1, merged: [], closed: [], failed: 1 });
     expect(gh.asked).toEqual([82]);
     expect(prRow(env, 81).state).toBe("open");
     // A row the webhook settled while GitHub was answering is not touched again.
     const racing = {
-      async pull(pr: number): Promise<PullState> {
+      pull: (pr: number) => Effect.sync((): PullState => {
         env.ctx.db.prepare("UPDATE prs SET state = 'closed', failing_since = NULL WHERE pr = ?").run(pr);
         return { state: "closed", merged: true, merged_at: null };
-      },
+      }),
     };
     expect(await reconcilePrs(env.ctx, racing, new Map(), undefined, silent)).toMatchObject({ merged: [], closed: [] });
     expect(prRow(env, 82).state).toBe("closed");
@@ -136,20 +137,63 @@ describe("a merged pull request stays merged", () => {
 });
 
 describe("the GitHub pull request reader", () => {
-  const reader = (res: Response, seen: { url?: string; auth?: string } = {}) => new GitHubPullReader("o/r", async () => "tok", (async (url: string, init: { headers: Record<string, string> }) => {
-    seen.url = url;
-    seen.auth = init.headers.Authorization;
+  const reader = (res: Response, seen: { url?: string; auth?: string | null } = {}) => new GitHubPullReader("o/r", async () => "tok", (async (url: URL | string, init: RequestInit) => {
+    seen.url = String(url);
+    seen.auth = new Headers(init.headers).get("authorization");
     return res;
-  }) as unknown as typeof fetch);
+  }) as typeof fetch);
+  const pull = (r: GitHubPullReader, pr: number) => Effect.runPromise(r.pull(pr));
+  const refusal = (r: GitHubPullReader, pr: number) => Effect.runPromise(Effect.flip(r.pull(pr)));
   it("reads state and merge time with the read credential; 404 is no pull request; other statuses stop the pass", async () => {
-    const seen: { url?: string; auth?: string } = {};
-    expect(await reader(Response.json({ state: "closed", merged: true, merged_at: "2026-12-13T05:56:39Z", title: "ignored" }), seen).pull(3392))
+    const seen: { url?: string; auth?: string | null } = {};
+    expect(await pull(reader(Response.json({ state: "closed", merged: true, merged_at: "2026-12-13T05:56:39Z", title: "ignored" }), seen), 3392))
       .toEqual({ state: "closed", merged: true, merged_at: "2026-12-13T05:56:39Z" });
     expect(seen).toEqual({ url: "https://api.github.com/repos/o/r/pulls/3392", auth: "Bearer tok" });
-    expect(await reader(Response.json({ state: "open", merged: false, merged_at: null })).pull(1)).toEqual({ state: "open", merged: false, merged_at: null });
-    expect(await reader(new Response("{}", { status: 404 })).pull(1)).toBeNull();
-    await expect(reader(new Response("{}", { status: 403 })).pull(1)).rejects.toBeInstanceOf(PullReadUnavailable);
-    await expect(reader(Response.json({ state: "draft" })).pull(1)).rejects.toBeInstanceOf(PullReadUnavailable);
+    expect(await pull(reader(Response.json({ state: "open", merged: false, merged_at: null })), 1)).toEqual({ state: "open", merged: false, merged_at: null });
+    expect(await pull(reader(Response.json({ state: "open", merged: false, merged_at: null, user: { id: 4242 } })), 2)).toEqual({ state: "open", merged: false, merged_at: null, author_id: 4242 });
+    expect(await pull(reader(new Response("{}", { status: 404 })), 1)).toBeNull();
+    expect(await refusal(reader(new Response("{}", { status: 403 })), 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 403" }));
+    expect(await refusal(reader(Response.json({ state: "draft" })), 1)).toEqual(new PullReadUnavailable({ reason: "unexpected pull request state" }));
+  });
+
+  it("evicts the cached read token on 401 so the next pass mints a fresh one, and keeps it on other refusals", async () => {
+    let minted = 0;
+    let cached: string | undefined;
+    const invalidated: string[] = [];
+    const credential = Object.assign(async () => (cached ??= `tok-${++minted}`), {
+      invalidate: (token: string) => {
+        invalidated.push(token);
+        if (cached === token) cached = undefined;
+      },
+    });
+    const statuses = [401, 403, 500, 401];
+    const auths: (string | null)[] = [];
+    const r = new GitHubPullReader("o/r", credential, (async (_url: URL | string, init: RequestInit) => {
+      auths.push(new Headers(init.headers).get("authorization"));
+      return new Response("{}", { status: statuses.shift() ?? 200 });
+    }) as typeof fetch);
+    expect(await refusal(r, 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 401" }));
+    expect(await refusal(r, 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 403" }));
+    expect(await Effect.runPromise(r.openPullNumbers())).toBeNull(); // HTTP 500
+    expect(await Effect.runPromise(r.openPullNumbers())).toBeNull(); // HTTP 401
+    expect(invalidated).toEqual(["tok-1", "tok-2"]);
+    expect(auths).toEqual(["Bearer tok-1", "Bearer tok-2", "Bearer tok-2", "Bearer tok-2"]);
+    // A throwing invalidate is best-effort and does not mask the refusal.
+    const throwing = new GitHubPullReader("o/r", Object.assign(async () => "tok", { invalidate: () => { throw new Error("boom"); } }),
+      (async () => new Response("{}", { status: 401 })) as typeof fetch);
+    expect(await refusal(throwing, 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 401" }));
+  });
+
+  it("lists open pull request numbers page by page and falls back to null on a refused page", async () => {
+    const pages = [Response.json(Array.from({ length: 100 }, (_, i) => ({ number: i + 1 }))), Response.json([{ number: 101 }, { number: "x" }])];
+    const urls: string[] = [];
+    const listing = new GitHubPullReader("o/r", "tok", (async (url: URL | string) => {
+      urls.push(String(url));
+      return pages.shift() ?? new Response("{}", { status: 500 });
+    }) as typeof fetch);
+    expect([...(await Effect.runPromise(listing.openPullNumbers())) ?? []]).toHaveLength(101);
+    expect(urls.map((u) => new URL(u).searchParams.get("page"))).toEqual(["1", "2"]);
+    expect(await Effect.runPromise(listing.openPullNumbers())).toBeNull();
   });
 
   it("skips per-PR REST lookups for still-open PRs when bulk openPullNumbers succeeds (>25 candidates)", async () => {
@@ -165,9 +209,7 @@ describe("the GitHub pull request reader", () => {
         29: { state: "closed", merged: true, merged_at: "2026-12-14T18:00:00Z" },
         30: { state: "closed", merged: false, merged_at: null },
       }),
-      async openPullNumbers() {
-        return new Set(Array.from({ length: 28 }, (_, i) => i + 1));
-      },
+      openPullNumbers: () => Effect.succeed(new Set(Array.from({ length: 28 }, (_, i) => i + 1))),
     };
     const checked: CheckedAt = new Map();
     const res = await reconcilePrs(env.ctx, gh, checked, undefined, silent);
@@ -176,5 +218,51 @@ describe("the GitHub pull request reader", () => {
     expect(checked.size).toBe(28);
     expect(prRow(env, 29).state).toBe("merged");
     expect(prRow(env, 30).state).toBe("closed");
+  });
+
+  it("issue #36585: backfills prs row when an orphan submission is confirmed open on GitHub", async () => {
+    const env = makeEnv({ policy: LEGACY_POLICY });
+    const a = await contributor(env, 4310, "orphan-open");
+    const c1 = (await (await env.req("POST", "/api/v1/leases/claim", { token: a, body: { agent: AGENT, task: "TASK-000001" } })).json()) as { lease: { id: string } };
+    const c2 = (await (await env.req("POST", "/api/v1/leases/claim", { token: a, body: { agent: AGENT, task: "TASK-000002" } })).json()) as { lease: { id: string } };
+    // Neither PR has a `prs` row (simulating a shrincs-gate outage).
+    expect((await env.req("POST", `/api/v1/leases/${c1.lease.id}/submissions`, { token: a, body: { pr: 4101, closing: true } })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${c2.lease.id}/submissions`, { token: a, body: { pr: 4102, closing: true } })).status).toBe(200);
+    env.clock.advance(PR_RECONCILE.settleMs + MIN);
+
+    // 4101 returns author_id from GitHub; 4102 omits author_id and falls back to the lease holder.
+    const gh = github({
+      4101: { state: "open", merged: false, merged_at: null, author_id: 4310 },
+      4102: { state: "open", merged: false, merged_at: null },
+    });
+    const res = await reconcilePrs(env.ctx, gh, new Map(), undefined, silent);
+    expect(res).toEqual({ asked: 2, merged: [], closed: [], failed: 0 });
+    expect(env.ctx.db.prepare("SELECT author, state, lease FROM prs WHERE pr = 4101").get()).toEqual({ author: 4310, state: "open", lease: c1.lease.id });
+    expect(env.ctx.db.prepare("SELECT author, state, lease FROM prs WHERE pr = 4102").get()).toEqual({ author: 4310, state: "open", lease: c2.lease.id });
+  });
+
+  it("issue #31493: deletes a 404 orphan submission even when another valid closing submission keeps the lease fulfilled", async () => {
+    const env = makeEnv({ policy: LEGACY_POLICY });
+    const a = await contributor(env, 4311, "orphan-404");
+    const c = (await (await env.req("POST", "/api/v1/leases/claim", { token: a, body: { agent: AGENT, task: "TASK-000001" } })).json()) as { lease: { id: string } };
+    const leaseId = c.lease.id;
+    // Valid open PR #4200 + bogus nonexistent PR #4201 on the same fulfilled lease.
+    await post(env, { type: "pr.opened", pr: 4200, author: 4311, lease: leaseId, checks: "passing" });
+    expect((await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token: a, body: { pr: 4200, closing: true } })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token: a, body: { pr: 4201, closing: true } })).status).toBe(200);
+    env.clock.advance(PR_RECONCILE.settleMs + MIN);
+
+    const gh = github({
+      4200: { state: "open", merged: false, merged_at: null },
+      4201: null,
+    });
+    const checked: CheckedAt = new Map();
+    const res = await reconcilePrs(env.ctx, gh, checked, undefined, silent);
+    expect(res.closed).toContain(4201);
+    // The lease stays fulfilled because PR #4200 is valid, but the 404 row for PR #4201 is deleted.
+    expect((env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(leaseId) as { state: string }).state).toBe("fulfilled");
+    expect((env.ctx.db.prepare("SELECT pr FROM submissions WHERE lease = ? ORDER BY pr").all(leaseId) as { pr: number }[]).map((r) => r.pr)).toEqual([4200]);
+    // Subsequent reconcileCandidates no longer re-queries 4201.
+    expect(reconcileCandidates(env.ctx, checked)).not.toContain(4201);
   });
 });

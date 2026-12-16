@@ -200,4 +200,78 @@ describe("guardrail releases (ADR 0043)", () => {
     expect(nowHeld.lease).toBeUndefined();
     expect(JSON.stringify(nowHeld)).toContain("guardrail-held");
   });
+
+  it("lists pre-held synthetic #misalignment tasks in GET /api/v1/guardrails and snapshot even with 0 guardrail releases (#36923)", async () => {
+    const env = makeEnv({ policy: makePaidSingleHoldPolicy() });
+    emptyQueue(env);
+    // Insert a synthetic #misalignment verification task (pre-held from creation, 0 guardrail releases)
+    env.ctx.db.prepare(`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, skill_track, min_tier, slots, priority, points_basis, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at)
+      VALUES ('TASK-910297', 'lead-research', 'Verify MIS-000900', 's', 1, '["COD-net-wallet-hypertree"]', 'general', 'T1', 5, 98, 'by-outcome', 'open', 1, 'MIS-000900#misalignment', 1, ?, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`)
+      .run(JSON.stringify([ASKER]));
+    // Also create a regular task held via a guardrail release
+    task(env, "TASK-009761");
+    const claudeUser = await contributor(env, 9_500_301);
+    const openUser = await contributor(env, 9_500_302);
+    const l1 = (await claim(env, claudeUser, "TASK-009761", CLAUDE)).lease.id as string;
+    await note(env, claudeUser, l1);
+    await release(env, claudeUser, l1);
+
+    // Claude is refused the pre-held #misalignment task as guardrail-held with pre-held wording (#37730)
+    const refused = await claim(env, claudeUser, "TASK-910297", CLAUDE);
+    expect(refused.lease).toBeUndefined();
+    expect(refused.reason).toBe("guardrail-held: this task is pre-held from your model by policy; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+
+    // Release-held task keeps the "another model stopped on this task" refusal wording (#37730)
+    const refusedReleaseHeld = await claim(env, await contributor(env, 9_500_303), "TASK-009761", CLAUDE);
+    expect(refusedReleaseHeld.lease).toBeUndefined();
+    expect(refusedReleaseHeld.reason).toBe("guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+
+    // GET /api/v1/tasks and GET /api/v1/tasks/:id expose withheld: "guardrail-held" for both pre-held and release-held tasks (#37730)
+    task(env, "TASK-009762");
+    const catalog = await j(await env.req("GET", "/api/v1/tasks"));
+    const byId = new Map((catalog.tasks as Array<Record<string, unknown>>).map((t) => [t.id, t]));
+    expect(byId.get("TASK-910297")?.withheld).toBe("guardrail-held");
+    expect(byId.get("TASK-009761")?.withheld).toBe("guardrail-held");
+    expect(byId.get("TASK-009762")?.withheld).toBeUndefined();
+
+    expect((await j(await env.req("GET", "/api/v1/tasks/TASK-910297"))).withheld).toBe("guardrail-held");
+    expect((await j(await env.req("GET", "/api/v1/tasks/TASK-009761"))).withheld).toBe("guardrail-held");
+    expect((await j(await env.req("GET", "/api/v1/tasks/TASK-009762"))).withheld).toBeUndefined();
+
+    // GET /api/v1/guardrails and /api/v1/snapshot MUST include TASK-910297 alongside TASK-009761
+    env.clock.advance(20_000);
+    const g = await j(await env.req("GET", "/api/v1/guardrails"));
+    const misEntry = g.held.find((h: any) => h.task === "TASK-910297");
+    expect(misEntry).toEqual({
+      task: "TASK-910297",
+      kind: "lead-research",
+      subject: "MIS-000900#misalignment",
+      targets: ["COD-net-wallet-hypertree"],
+      state: "open",
+      first_at: "2026-01-01T00:00:00.000Z",
+      releases: 0,
+      people: 0,
+      models: [],
+      fulfilled_since: 0,
+    });
+    expect(g.held.map((h: any) => h.task)).toContain("TASK-009761");
+
+    const snap = await j(await env.req("GET", "/api/v1/snapshot"));
+    expect(snap.guardrails.held.map((h: any) => h.task)).toContain("TASK-910297");
+
+    // When an open-weight verifier claims and later releases with guardrail, release metrics fold into the pre-held entry
+    const openLease = (await claim(env, openUser, "TASK-910297", OPEN)).lease.id as string;
+    await note(env, openUser, openLease);
+    await release(env, openUser, openLease);
+    env.clock.advance(20_000);
+    const gAfter = await j(await env.req("GET", "/api/v1/guardrails"));
+    const misEntryAfter = gAfter.held.find((h: any) => h.task === "TASK-910297");
+    expect(misEntryAfter).toMatchObject({
+      task: "TASK-910297",
+      first_at: "2026-01-01T00:00:00.000Z",
+      releases: 1,
+      people: 1,
+      models: ["fireworks-ai/accounts/fireworks/models/deepseek-v4"],
+    });
+  });
 });

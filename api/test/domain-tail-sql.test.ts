@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadRepo, type Policy } from "@shrincs/checker";
+import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { allAudit, appendAudit, auditTail, verifyDbChain } from "../src/audit.ts";
 import { clusters, deleteControl, getControl, isPaused, mode, pausedScopes, pauses, setControl } from "../src/controls.ts";
@@ -349,7 +350,9 @@ describe("internal.ts effect/sql", () => {
        VALUES ('LSE-0002', 'TASK-1', 2, 20, 'area-review', '{}', ?, ?, ?, ?, 'released', 'abandoned', ?, ?)`,
       now, now, now, now, now, now,
     );
-    run(env.ctx.db, "INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (77, 10, 'open', 'LSE-0001', ?)", now);
+    // The gate records a lease on a PR only for its holder (holder 30 wrote PR 77); approverInvolvement still takes
+    // the author under review from its input.
+    run(env.ctx.db, "INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (77, 30, 'open', 'LSE-0001', ?)", now);
     run(env.ctx.db, "INSERT INTO review_history (reviewer, author, subject, at, source) VALUES (20, 10, 'FND-1', ?, 'pr')", now);
     run(env.ctx.db, "INSERT INTO review_history (reviewer, author, subject, at, source) VALUES (20, 10, 'FND-2', ?, 'pr')", now);
 
@@ -382,10 +385,10 @@ describe("pr-reconcile.ts effect/sql", () => {
     const res = await reconcilePrs(
       env.ctx,
       {
-        pull: async (pr) =>
-          pr === 102
+        pull: (pr) =>
+          Effect.succeed(pr === 102
             ? { state: "closed", merged: true, merged_at: "2026-12-10T00:00:00.000Z" }
-            : { state: "closed", merged: false, merged_at: null },
+            : { state: "closed", merged: false, merged_at: null }),
       },
       checked,
       undefined,

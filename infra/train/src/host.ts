@@ -9,21 +9,23 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
-import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import * as References from "effect/References";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import { TrainAws } from "./aws.ts";
+import { TrainAws, type SqsMessage } from "./aws.ts";
 import { CheckOutcome } from "./checks.ts";
+import { TrainDynamoState } from "./dynamo-state.ts";
 import { TrainGit } from "./git.ts";
 import { TrainGitHub } from "./github.ts";
+import { causeSummary, flatJsonLogger } from "./log.ts";
 import { publish, StatusBook } from "./publish.ts";
+import { TrainTokenSource } from "./token-source.ts";
 import {
   CheckRunner,
   Mode,
@@ -81,92 +83,6 @@ export type HostConfig = Config.Success<typeof hostConfig>;
 
 export const readHostConfig = (env: Record<string, string | undefined>) =>
   hostConfig.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))));
-
-const s = (v: string) => ({ S: v });
-const n = (v: number) => ({ N: String(v) });
-const DAY = 86_400;
-
-export interface DynamoStateInterface {
-  readonly lock: (owner: string, leaseSeconds?: number) => Effect.Effect<boolean, TrainStateError>;
-  readonly report: (r: CycleReport) => Effect.Effect<void, TrainStateError>;
-  readonly status: (fields: Record<string, unknown>) => Effect.Effect<void, TrainStateError>;
-  readonly prState: (pr: number, state: string, detail: Record<string, unknown>) => Effect.Effect<void, TrainStateError>;
-}
-
-export class DynamoState extends Context.Service<DynamoState, DynamoStateInterface>()(
-  "@shrincs/train/DynamoState",
-) {}
-
-/** DynamoDB state: `lock/writer`, `status/current`, `pr#<n>/state`, `cycle/<at>`. History expires after 30 days. */
-export const dynamoStateLayer = (table: string) =>
-  Layer.effect(
-    DynamoState,
-    Effect.gen(function* () {
-      const aws = yield* TrainAws.Service;
-
-      const ttl = Effect.fnUntraced(function* (days: number) {
-        const nowMs = yield* Clock.currentTimeMillis;
-        return n(Math.floor(nowMs / 1000) + days * DAY);
-      });
-
-      const lock = Effect.fn("TrainHost.DynamoState.lock")(function* (owner: string, leaseSeconds = 300) {
-        const nowSec = Math.floor((yield* Clock.currentTimeMillis) / 1000);
-        return yield* aws.ddb("PutItem", {
-          TableName: table,
-          Item: { pk: s("lock"), sk: s("writer"), owner: s(owner), until: n(nowSec + leaseSeconds) },
-          ConditionExpression: "attribute_not_exists(pk) OR #o = :me OR #u < :now",
-          ExpressionAttributeNames: { "#o": "owner", "#u": "until" },
-          ExpressionAttributeValues: { ":me": s(owner), ":now": n(nowSec) },
-        }).pipe(
-          Effect.as(true),
-          Effect.catchTag("TrainAws.ConditionalCheckFailed", () => Effect.succeed(false)),
-          Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.lock", cause })),
-        );
-      });
-
-      const report = Effect.fn("TrainHost.DynamoState.report")(function* (r: CycleReport) {
-        const expiresAt = yield* ttl(30);
-        yield* aws.ddb("PutItem", {
-          TableName: table,
-          Item: { pk: s("cycle"), sk: s(`${r.at}`), report: s(JSON.stringify(r)), expires_at: expiresAt },
-        }).pipe(Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.report", cause })));
-      });
-
-      const status = Effect.fn("TrainHost.DynamoState.status")(function* (fields: Record<string, unknown>) {
-        const nowMs = yield* Clock.currentTimeMillis;
-        yield* aws.ddb("PutItem", {
-          TableName: table,
-          Item: {
-            pk: s("status"),
-            sk: s("current"),
-            status: s(JSON.stringify({ ...fields, at: new Date(nowMs).toISOString() })),
-          },
-        }).pipe(Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.status", cause })));
-      });
-
-      const prState = Effect.fn("TrainHost.DynamoState.prState")(function* (
-        pr: number,
-        state: string,
-        detail: Record<string, unknown>,
-      ) {
-        const nowMs = yield* Clock.currentTimeMillis;
-        const expiresAt = yield* ttl(30);
-        yield* aws.ddb("PutItem", {
-          TableName: table,
-          Item: {
-            pk: s(`pr#${pr}`),
-            sk: s("state"),
-            state: s(state),
-            detail: s(JSON.stringify(detail)),
-            at: s(new Date(nowMs).toISOString()),
-            expires_at: expiresAt,
-          },
-        }).pipe(Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.prState", cause })));
-      });
-
-      return DynamoState.of({ lock, report, status, prState });
-    }),
-  );
 
 export class CheckerSocketError extends Schema.TaggedError<CheckerSocketError>()(
   "TrainHost.CheckerSocketError",
@@ -323,6 +239,65 @@ export function prsFromEvents(
   return [...out].filter((x) => Number.isSafeInteger(x) && x > 0);
 }
 
+/** Fresh messages per drain: what this many full receives hold (100), so the refreshes cost what they did. */
+export const MAX_RECEIVES = 10;
+/** Receives per drain in any case: up to 1,000 messages, the stale ones deleted unread. */
+export const MAX_STALE_RECEIVES = 100;
+/** Stop receiving after this long, well inside the queue's 60 s visibility timeout. */
+const DRAIN_BUDGET_MS = 30_000;
+/** Slack for GitHub serving a change a little after its webhook: a message this close to the scan stays fresh. */
+export const STALE_MARGIN_MS = 60_000;
+
+/**
+ * Drain the events queue. A message sent before `scannedFromMs` (the start of the last complete scan, less
+ * STALE_MARGIN_MS) is stale: that scan already read its PR, so it is deleted unread. The rest are fresh: each named PR
+ * is refreshed once, then those messages are deleted, so a failed refresh leaves them on the queue (at least once).
+ * Receiving stops at a short batch, the time budget, MAX_RECEIVES * 10 fresh messages or MAX_STALE_RECEIVES receives.
+ * Only fresh messages cost GraphQL, so a stale backlog drains up to 1,000 a pass for no more than before.
+ */
+export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
+  url: string,
+  firstWaitSeconds: number,
+  scannedFromMs: number,
+) {
+  const aws = yield* TrainAws.Service;
+  const train = yield* Train.Service;
+  const startMs = yield* Clock.currentTimeMillis;
+  const cutoffMs = scannedFromMs - STALE_MARGIN_MS;
+  // A message without SentTimestamp gives NaN, which is never below the cutoff: it counts as fresh.
+  const isStale = (m: SqsMessage) => Number(m.Attributes?.SentTimestamp) < cutoffMs;
+  const stale: SqsMessage[] = [];
+  const msgs: SqsMessage[] = [];
+  for (let i = 0; i < MAX_STALE_RECEIVES; i++) {
+    const got = (yield* aws.sqsReceive(url, i === 0 ? firstWaitSeconds : 0)).Messages ?? [];
+    const fresh = got.filter((m) => !isStale(m));
+    stale.push(...got.filter(isStale));
+    msgs.push(...fresh);
+    if (got.length < 10 || (yield* Clock.currentTimeMillis) - startMs >= DRAIN_BUDGET_MS) break;
+    if (msgs.length >= MAX_RECEIVES * 10) break;
+  }
+  if (!stale.length && !msgs.length) return;
+  if (stale.length) yield* aws.sqsDelete(url, stale.map((m) => m.ReceiptHandle));
+  const headCache = new Map<string, number | undefined>();
+  const bodies = msgs.map((m) => m.Body);
+  for (const b of bodies) {
+    const parsed = decodeTrainEvent(b);
+    if (Option.isSome(parsed) && typeof parsed.value.check?.head_sha === "string") {
+      const sha = parsed.value.check.head_sha;
+      if (!headCache.has(sha)) {
+        headCache.set(sha, Option.getOrUndefined(yield* train.numberForHead(sha)));
+      }
+    }
+  }
+  const prs = prsFromEvents(bodies, (sha) => headCache.get(sha));
+  if (prs.length) yield* train.refresh(prs);
+  if (msgs.length) yield* aws.sqsDelete(url, msgs.map((m) => m.ReceiptHandle));
+  const received = stale.length + msgs.length;
+  yield* Effect.logInfo("train.events").pipe(
+    Effect.annotateLogs({ received, stale: stale.length, fresh: msgs.length, prs: prs.length, deleted: received }),
+  );
+});
+
 const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
   taskApiBase: string,
   contextFile: string,
@@ -348,6 +323,52 @@ const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
   );
 });
 
+export class LockLost extends Schema.TaggedError<LockLost>()(
+  "Train.LockLost",
+  {
+    owner: Schema.String,
+  },
+) {}
+
+/** How often the writer lease is renewed while a cycle runs (the lease is `TrainDynamoState.lock`'s, 300 s). */
+export const LOCK_RENEW_EVERY = Duration.seconds(30);
+
+/**
+ * Runs `work` while renewing the writer lease every `LOCK_RENEW_EVERY`. A renewal that fails to reach DynamoDB is
+ * logged (`train.lock-renew-failed`) and the next one tries again. A renewal DynamoDB refuses means another writer
+ * holds the lock: it logs `train.lock-lost` and interrupts `work`, which then fails with `LockLost` (the cycle's push
+ * is uninterruptible, so it stops before the push or after it, never inside it).
+ */
+export const withLockHeartbeat = <A, E, R>(
+  renew: Effect.Effect<boolean, TrainStateError>,
+  owner: string,
+  work: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | LockLost | TrainStateError, R> => {
+  const beat = renew.pipe(
+    Effect.catchTag("Train.StateError", (e) =>
+      Effect.logWarning("train.lock-renew-failed").pipe(
+        Effect.annotateLogs({ error: String(e.cause).slice(0, 200) }),
+        Effect.as(true),
+      ),
+    ),
+    Effect.flatMap((ok) =>
+      ok
+        ? Effect.void
+        : Effect.logWarning("train.lock-lost").pipe(
+            Effect.annotateLogs({ owner }),
+            Effect.andThen(Effect.fail(new LockLost({ owner }))),
+          ),
+    ),
+  );
+  // First renewal one period after the lock was taken, then one every period: never a second wait on top of `spaced`.
+  const heartbeat = beat.pipe(
+    Effect.repeat(Schedule.spaced(LOCK_RENEW_EVERY)),
+    Effect.delay(LOCK_RENEW_EVERY),
+    Effect.andThen(Effect.never),
+  );
+  return Effect.raceFirst(work, heartbeat);
+};
+
 export const runDaemon = (env: Record<string, string | undefined> = process.env) =>
   Effect.gen(function* () {
     const cfg = yield* readHostConfig(env);
@@ -358,17 +379,17 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
 
     const awsLayer = TrainAws.layer({ region: cfg.awsRegion, env });
     const gitLayer = TrainGit.layer(cfg.mirrorDir);
-    const tokenLayer = TrainGitHub.brokerTokenLayer(cfg.brokerFunctionName).pipe(Layer.provide(awsLayer));
+    const tokenLayer = TrainTokenSource.brokerLayer(cfg.brokerFunctionName).pipe(Layer.provide(awsLayer));
     const githubLayer = TrainGitHub.layer({
       proxy: Option.getOrUndefined(cfg.httpsProxy),
     }).pipe(Layer.provide(tokenLayer));
-    const dynamoLayer = dynamoStateLayer(cfg.stateTable).pipe(Layer.provide(awsLayer));
+    const dynamoLayer = TrainDynamoState.layer(cfg.stateTable).pipe(Layer.provide(awsLayer));
     const verdictLayer = hygieneVerdictLayer(cfg.hygieneFunctionName, cfg.contentRepo).pipe(Layer.provide(awsLayer));
 
     const sinkLayer = Layer.effect(
       StateSink,
       Effect.gen(function* () {
-        const state = yield* DynamoState;
+        const state = yield* TrainDynamoState.Service;
         return StateSink.of({
           report: Effect.fn("TrainHost.sink.report")(function* (r: CycleReport) {
             book.cycle(r);
@@ -438,6 +459,8 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       maxPerHour: cfg.maxPerHour,
       minGraphqlRemaining: cfg.minGraphqlRemaining,
       parkFile: join(cfg.workDir, "..", "parked.json"),
+      closeDropped: cfg.mode === "live",
+      allowMissingActionsAfterMs: 10 * 60_000,
       holdForQueue: cfg.holdForQueue,
       queueStarveMs: cfg.queueStarveMinutes * 60_000,
       ignoreHoldInDryRun: cfg.ignoreHoldInDryRun,
@@ -453,7 +476,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
     yield* Effect.gen(function* () {
       const aws = yield* TrainAws.Service;
       const gh = yield* TrainGitHub.Service;
-      const state = yield* DynamoState;
+      const state = yield* TrainDynamoState.Service;
       const train = yield* Train.Service;
 
       const startMs = yield* Clock.currentTimeMillis;
@@ -465,30 +488,13 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       const onePass = Effect.gen(function* () {
         const locked = yield* state.lock(me);
         if (!locked) {
+          yield* Effect.logInfo("train.lock-wait");
           yield* state.status({ mode: cfg.mode, waiting: "lock held by another writer" });
           yield* Effect.sleep(Duration.seconds(30));
           return;
         }
-        // Renew the 120s DynamoDB writer lease while a long scan or check batch is in flight.
-        const r = yield* Effect.scoped(
-          Effect.gen(function* () {
-            yield* Effect.forkScoped(
-              state.lock(me).pipe(
-                Effect.tap((ok) =>
-                  ok ? Effect.void : Effect.logWarning("train.lock-lost").pipe(Effect.annotateLogs({ owner: me })),
-                ),
-                Effect.catchTag("Train.StateError", (e) =>
-                  Effect.logWarning("train.lock-renew-failed").pipe(
-                    Effect.annotateLogs({ error: String(e.cause).slice(0, 200) }),
-                  ),
-                ),
-                Effect.delay(Duration.seconds(30)),
-                Effect.repeat(Schedule.spaced(Duration.seconds(30))),
-              ),
-            );
-            return yield* train.cycle();
-          }),
-        );
+        // Renew the DynamoDB writer lease while a long scan or check batch is in flight; losing it stops the cycle.
+        const r = yield* withLockHeartbeat(state.lock(me), me, train.cycle());
         const eligible = yield* train.eligibleCount();
         const skips = yield* train.skipCounts();
         const ghStats = yield* gh.stats();
@@ -537,30 +543,13 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
 
         // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
         const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
-        const recv = yield* aws.sqsReceive(cfg.eventsQueueUrl, busy ? 0 : 20);
-        const msgs = recv.Messages ?? [];
-        if (msgs.length) {
-          const headCache = new Map<string, number | undefined>();
-          const bodies = msgs.map((m) => m.Body);
-          for (const b of bodies) {
-            const parsed = decodeTrainEvent(b);
-            if (Option.isSome(parsed) && typeof parsed.value.check?.head_sha === "string") {
-              const sha = parsed.value.check.head_sha;
-              if (!headCache.has(sha)) {
-                headCache.set(sha, Option.getOrUndefined(yield* train.numberForHead(sha)));
-              }
-            }
-          }
-          const prs = prsFromEvents(bodies, (sha) => headCache.get(sha));
-          if (prs.length) yield* train.refresh(prs);
-          yield* aws.sqsDelete(cfg.eventsQueueUrl, msgs.map((m) => m.ReceiptHandle));
-        }
+        yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
       }).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
-            Effect.logError("train.error").pipe(
-              Effect.annotateLogs({ error: Cause.pretty(cause).slice(0, 500) }),
+            Effect.logError("train.error", cause).pipe(
+              Effect.annotateLogs({ error: causeSummary(cause) }),
               // A failed cycle starts its scan over: never retry faster than once a minute.
               Effect.andThen(Effect.sleep(Duration.seconds(60))),
             ),
@@ -571,15 +560,24 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
     }).pipe(Effect.provide(appLayer));
   }).pipe(Effect.provide(Logger.layer([flatJsonLogger])));
 
-/** Flat JSON log line matching docs/runbooks/merge-train.md (`jq -c 'select(.msg=="train.cycle")'`). */
-const flatJsonLogger = Logger.make(({ logLevel, message, fiber }) => {
-  const annotations = fiber.getRef(References.CurrentLogAnnotations);
-  const msg = Array.isArray(message) ? message.map(String).join(" ") : String(message);
-  console.log(JSON.stringify({ level: logLevel.toLowerCase(), msg, ...annotations }));
-});
+/**
+ * The log line for a daemon fiber that ended, or undefined when nothing went wrong: it runs forever, and an
+ * interruption alone is the SIGINT/SIGTERM stop. Anything else (bad config, a failed layer or mirror setup) is a
+ * startup failure the service manager should see.
+ */
+export const daemonExitLine = (exit: Exit.Exit<unknown, unknown>): Record<string, string> | undefined =>
+  Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)
+    ? { level: "error", msg: "train.startup-failed", cause: causeSummary(exit.cause) }
+    : undefined;
 
 if (process.argv[1] && /(?:host\.ts|train\.js)$/.test(process.argv[1])) {
   const fiber = Effect.runFork(runDaemon(process.env));
+  fiber.addObserver((exit) => {
+    const line = daemonExitLine(exit);
+    if (line === undefined) return;
+    console.log(JSON.stringify(line));
+    process.exit(1);
+  });
   const stop = () => {
     void Effect.runPromise(Fiber.interrupt(fiber)).finally(() => process.exit(0));
   };

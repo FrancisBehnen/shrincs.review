@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, OPEN_PR_LIMIT_LABEL, evaluateGate, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
+import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, OPEN_PR_LIMIT_LABEL, evaluateGate, formatRecordPrCloseComment, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const msg = "FND-000010 sec: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
@@ -197,6 +197,33 @@ describe("shrincs-gate", () => {
     expect(d.reasons).toEqual(["no-form"]);
     expect(d.close).toBeNull();
   });
+  it("fails a platform PR that backdates or re-dates a bug credit (ADR 0047), for maintainers too", () => {
+    const credit = (issue: number, severity: string, day: string) =>
+      `  - issue: ${issue}\n    reporter: 4242\n    kind: bug\n    severity: ${severity}\n    reason: "fixed"\n    granted_by: Rob1Ham\n    granted_at: "${day}"\n`;
+    const old = credit(24522, "feature", "2026-12-14");
+    const pr = (head: string) => base({
+      now: "2026-12-20T09:00:00Z",
+      pr: { ...base().pr, branch: "m/credit", title: "governance: credit a reporter", body: "Credit." },
+      commits: [{ sha: "c".repeat(40), message: "governance: credit a reporter\n\nbody\n\nAgent: x/y\nTask: none\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: "governance/bug-credits.yaml", status: "modified", bytes: 1000 }],
+      contents: { "governance/bug-credits.yaml": `bug_credits:\n${head}` },
+      bugCreditsBase: `bug_credits:\n${old}`,
+      author: { tier: "T3", open_prs: 1, maintainer: true },
+      lease: { status: "none" },
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    const rules = (head: string) => evaluateGate(pr(head), policy).issues.map((i) => i.rule).filter((r) => r.startsWith("bug-credit."));
+    expect(rules(old + credit(30000, "medium", "2026-12-20"))).toEqual([]);
+    expect(rules(old + credit(30000, "blocker", "2026-12-19"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(old + credit(30000, "low", "2026-12-17"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(old + credit(30000, "low", "2099-01-01"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(credit(24522, "feature", "2026-12-19"))).toEqual(["bug-credit.redated"]);
+    const failed = evaluateGate(pr(old + credit(30000, "low", "2099-01-01")), policy);
+    expect(failed.conclusion).toBe("failure");
+    expect(failed.reasons).toContain("schema");
+    // Without the base text (not read) the rule is skipped rather than guessed
+    expect(evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy).issues.map((i) => i.rule)).not.toContain("bug-credit.redated");
+  });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
     expect(d.conclusion).toBe("failure");
@@ -241,7 +268,7 @@ describe("shrincs-gate", () => {
       files: [{ path, status: "added", bytes: 500 }],
       contents: {}, lease: { status: "none" },
     });
-    const by = (user_id: number, tier: "T0" | "T1" | "T2" | "T3", over: { maintainer?: boolean; involved?: boolean } = {}) => ({ user_id, tier, maintainer: false, involved: false, ...over });
+    const by = (user_id: number, tier: "T0" | "T1" | "T2" | "T3" | "T4" | "T5", over: { maintainer?: boolean; involved?: boolean } = {}) => ({ user_id, tier, maintainer: false, involved: false, ...over });
     const needs = (p: GateInput, approvals: GateInput["approvals"], pol: typeof policy) => evaluateGate({ ...p, approvals }, pol).reasons.includes("approval-required");
 
     it("the shipped policy has the launch switch on", () => {
@@ -252,6 +279,7 @@ describe("shrincs-gate", () => {
       expect(needs(p, [by(1, "T2"), by(2, "T2")], on)).toBe(false);
       expect(needs(p, [by(1, "T2"), by(2, "T3")], on)).toBe(false);
       expect(needs(p, [by(1, "T3"), by(2, "T3")], on)).toBe(false);
+      expect(needs(p, [by(1, "T4"), by(2, "T5")], on)).toBe(false);
       expect(needs(p, [by(1, "T2", { maintainer: true })], on)).toBe(false); // a maintainer still suffices alone
     });
     it("switch on: one approval, T1 or T0 approvals, involved approvers and the author never count", () => {
@@ -275,6 +303,7 @@ describe("shrincs-gate", () => {
       expect(needs(p, [by(1, "T3")], off)).toBe(true);
       expect(needs(p, [by(1, "T3"), by(2, "T3", { involved: true })], off)).toBe(true);
       expect(needs(p, [by(1, "T3"), by(2, "T3")], off)).toBe(false);
+      expect(needs(p, [by(1, "T4"), by(2, "T5")], off)).toBe(false);
       expect(needs(p, [by(1, "T1", { maintainer: true })], off)).toBe(false);
       expect(needs(p, [by(42, "T3", { maintainer: true })], off)).toBe(true);
     });
@@ -391,7 +420,7 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     expect(evaluateGate(lead({}, ["FND-000322", "GRV-000057"]), policy)).toMatchObject({ conclusion: "success", close: null });
   });
 
-  it("fails, never closes, a PR whose new record uses an unreserved ID, with a note that says how to fix it", () => {
+  it("keeps open a PR whose new record uses an unreserved ID, with a note that says how to fix it in place", () => {
     const d = evaluateGate(lead({}, ["FND-000322"]), policy);
     expect(d.conclusion).toBe("failure");
     expect(d.reasons).toEqual(["id-not-reserved"]);
@@ -399,7 +428,7 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     expect(d.issues).toEqual([{ path: "graveyard/GRV-000057.md", rule: "gate.id-not-reserved" }]);
     expect(d.summary.error_count).toBe(1);
     expect(d.notes).toEqual([
-      'id-not-reserved: GRV-000057 is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"GRV","lease":"LSE-000933"}, use the ID it returns for the record\'s file name and id, and push again.',
+      'id-not-reserved: GRV-000057 is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"GRV"}, use the ID it returns for the record\'s file name and id, and push again.',
     ]);
   });
 
@@ -416,6 +445,9 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     const d = evaluateGate(finding, policy);
     expect(d.reasons).toContain("id-not-reserved");
     expect(d.intake).toBeNull();
+    expect(d.notes).toContain(
+      'id-not-reserved: FND-000010 is not reserved to lease LSE-000007 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"FND","lease":"LSE-000007"}, use the ID it returns for the record\'s file name and id, and push again.',
+    );
     expect(evaluateGate(base({ lease: { ...finding.lease, reserved_ids: ["FND-000010"] }, contents: finding.contents }), policy).conclusion).toBe("success");
   });
 });
@@ -501,5 +533,96 @@ describe("shrincs-gate: cyber-guardrail disclosure and automatic PR flagging", (
       path: "findings/FND-000010/reviews/REV-000031.md",
       rule: "agent.guardrail_encountered.required",
     });
+  });
+});
+
+describe("shrincs-gate: lease-free proposal ID reservations (issue #36053)", () => {
+  const proposal = (over: Partial<GateInput> = {}): GateInput => base({
+    pr: { ...base().pr, branch: "p/add-task", title: "proposal: add a task" },
+    commits: [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+    files: [{ path: "tasks/TASK-000200.md", status: "added", bytes: 500 }],
+    contents: { "tasks/TASK-000200.md": "---\nid: TASK-000200\ntype: task\n---\nbody\n" },
+    lease: { status: "none" },
+    approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    ...over,
+  });
+
+  it("fails with id-not-reserved (and stays open) when a proposal PR adds an unreserved TASK ID", () => {
+    const d = evaluateGate(proposal({ holder_reserved_ids: ["TASK-000199"] }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["id-not-reserved"]);
+    expect(d.close).toBeNull();
+    expect(d.issues).toEqual([{ path: "tasks/TASK-000200.md", rule: "gate.id-not-reserved" }]);
+    expect(d.notes).toEqual([
+      'id-not-reserved: TASK-000200 is not reserved to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"TASK"}, use the ID it returns for the record\'s file name and id, and push again.',
+    ]);
+  });
+
+  it("passes when the proposal PR's TASK ID is in holder_reserved_ids, or when holder_reserved_ids is undefined (older API)", () => {
+    expect(evaluateGate(proposal({ holder_reserved_ids: ["TASK-000200"] }), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(proposal({ holder_reserved_ids: undefined }), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+
+  it("does not enforce id-not-reserved on maintainer (m/) platform PRs", () => {
+    const maint = base({
+      pr: { ...base().pr, branch: "m/add-tasks", title: "tasks: seed" },
+      commits: [{ sha: "c".repeat(40), message: "tasks: seed\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+      files: [{ path: "tasks/TASK-000200.md", status: "added", bytes: 500 }],
+      contents: { "tasks/TASK-000200.md": "---\nid: TASK-000200\ntype: task\n---\nbody\n" },
+      lease: { status: "none" },
+      holder_reserved_ids: [],
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    expect(evaluateGate(maint, policy).reasons).not.toContain("id-not-reserved");
+  });
+});
+
+describe("shrincs-gate: graveyard.task-required on TASK-900000+ (issue #36245)", () => {
+  const grvGen = (taskLine: string): GateInput => base({
+    pr: { ...base().pr, branch: "t/TASK-900123/933", title: "TASK-900123 lead-research: null result" },
+    commits: [{ sha: "c".repeat(40), message: "TASK-900123 lead-research: null result\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-900123\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+    files: [{ path: "graveyard/GRV-000057.md", status: "added", bytes: 500 }],
+    contents: { "graveyard/GRV-000057.md": `---\nid: GRV-000057\ntype: graveyard\nsubject: SPC-x\n${taskLine}---\nbody\n` },
+    lease: { status: "active", lease: "LSE-000933", task_kind: "lead-research", reserved_ids: ["GRV-000057"] },
+  });
+
+  it("fails with schema and graveyard.task-required (keeping PR open) when task: is missing, and passes when present", () => {
+    const bad = evaluateGate(grvGen(""), policy);
+    expect(bad.conclusion).toBe("failure");
+    expect(bad.reasons).toContain("schema");
+    expect(bad.close).toBeNull();
+    expect(bad.issues).toContainEqual({ path: "graveyard/GRV-000057.md", rule: "graveyard.task-required" });
+
+    const ok = evaluateGate(grvGen("task: TASK-900123\n"), policy);
+    expect(ok).toMatchObject({ conclusion: "success", close: null });
+  });
+});
+
+describe("shrincs-gate: tree flags (#38534) and record-pr fix guidance (#38364)", () => {
+  it("surfaces non-error treeIssues in summary.flag_count and structured notes without adding hygiene:content-flag", () => {
+    const d = evaluateGate(base({
+      treeIssues: [
+        { path: "web/topics/TOP-core-protocol-fxmss.md", rule: "web.stale-merkle", message: "untrusted @mention text", level: "flag" },
+        { path: "web/topics/TOP-core-protocol-fxmss.md", rule: "web.stale-citation", message: "another raw message", level: "flag" },
+      ],
+    }), policy);
+    expect(d.conclusion).toBe("success");
+    expect(d.summary.error_count).toBe(0);
+    expect(d.summary.flag_count).toBe(2);
+    expect(d.labels.add).not.toContain("hygiene:content-flag");
+    expect(d.labels.remove).toContain("hygiene:content-flag");
+    expect(d.notes).toEqual([
+      "flag: web.stale-merkle web/topics/TOP-core-protocol-fxmss.md",
+      "flag: web.stale-citation web/topics/TOP-core-protocol-fxmss.md",
+    ]);
+  });
+
+  it("formatRecordPrCloseComment leads with amend + force-with-lease before mentioning fixup commits", () => {
+    const body = formatRecordPrCloseComment(42, "a".repeat(40));
+    const amendIdx = body.indexOf("git commit --amend && git push --force-with-lease");
+    const fixupIdx = body.indexOf("fixup commit");
+    expect(amendIdx).toBeGreaterThan(-1);
+    expect(fixupIdx).toBeGreaterThan(-1);
+    expect(amendIdx).toBeLessThan(fixupIdx);
   });
 });

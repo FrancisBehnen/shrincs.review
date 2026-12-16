@@ -17,7 +17,7 @@ locals {
   canonical  = var.site_hostnames[0]
   # 03 §2.3 A: dynamic routes go to the API host. /findings/FND-* is a fallback (origin group, below).
   api_paths = ["/api/*", "/auth/*", "/internal/*", "/healthz"]
-  # 03 §2.3 A: content security policy for the site.
+  # 03 §2.3 A: content security policy for the site. The browser fetches same-origin data only.
   site_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
   lambda_arn          = "arn:aws:lambda:${var.region}:${local.account_id}:function"
@@ -65,7 +65,7 @@ locals {
     JOB_QUOTA_PER_DAY = tostring(var.job_quota_per_day)
     # Bug reports file through broker-reporter (issues: write); ISSUE_FILER set to 0 turns it off.
     BROKER_REPORTER_FUNCTION_NAME = var.broker_reporter_function_name
-    CONTENT_SYNC_MIN_GAP_SECONDS  = "25"
+    CONTENT_SYNC_MIN_GAP_SECONDS  = "120"
     SNAPSHOT_LOCK_DAYS            = tostring(var.snapshot_lock_days)
     # Read by the AWS SDK for Go v1 (Litestream 0.3): use s3.us-east-1.amazonaws.com, not the global endpoint.
     AWS_S3_US_EAST_1_REGIONAL_ENDPOINT = "regional"
@@ -221,6 +221,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "backups" {
     }
     noncurrent_version_expiration {
       noncurrent_days = var.wal_retention_days
+    }
+  }
+  # Snapshots are kept as long as their Governance lock: expire on the day the lock ends, then remove the old version.
+  # Lifecycle skips a version that is still locked and deletes it on a later run.
+  rule {
+    id     = "web-snapshots-lock-days"
+    status = "Enabled"
+    filter {
+      prefix = "backups/web-snapshots/"
+    }
+    expiration {
+      days = var.snapshot_lock_days
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
     }
   }
   rule {

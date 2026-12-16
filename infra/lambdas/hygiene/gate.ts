@@ -6,6 +6,7 @@ import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import { SEQ_ID } from "../../../checker/src/ids.ts";
 import { checkFindingMissionScope } from "../../../checker/src/finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "../../../checker/src/follow-ups.ts";
+import { BUG_CREDITS_PATH, checkBugCreditChanges } from "../../../checker/src/governance.ts";
 import { lintContent } from "../../../checker/src/lint-content.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
@@ -43,7 +44,7 @@ export interface Approval {
 
 export interface GateInput {
   event: "pull_request" | "merge_group";
-  pr: { number: number; head_sha: string; branch: string; title: string; body: string; author_id: number; author_login: string };
+  pr: { number: number; head_sha: string; branch: string; title: string; body: string; author_id: number; author_login: string; draft?: boolean };
   commits: CommitInput[];
   files: PrFile[];
   /** The file list stops short of the PR's changed-file count (GitHub lists at most 3000 files). */
@@ -52,9 +53,21 @@ export interface GateInput {
   contents: Record<string, string>;
   /** Optional base-branch text of target/modified record files, for author-ownership and immutability checks. */
   baseContents?: Record<string, string>;
+  /**
+   * Base-branch text of governance/bug-credits.yaml when the PR modifies it, read for every author (ADR 0047). Kept
+   * apart from `baseContents`, whose presence turns on the non-maintainer ownership checks.
+   */
+  bugCreditsBase?: string;
+  /** For an `a/<FND>` amendment: what the finding already has on the base branch (absent: not checked). */
+  amendmentBase?: { reviews: number; decisions: number; withdrawn: boolean };
   form?: PrForm;
   author: { tier: Tier; open_prs: number; maintainer: boolean; open_prs_limit?: number; unverified?: boolean };
   lease: LeaseVerification;
+  /**
+   * IDs reserved to the PR author (`GET /internal/ids/held`), used to enforce sequential-ID reservations on
+   * lease-free `proposal` (`p/...`) PRs (issue #36053). Undefined when not fetched or on an older API.
+   */
+  holder_reserved_ids?: string[];
   approvals: Approval[];
   /** Schema/link issues from `validate` on the merged tree, restricted to changed paths. */
   treeIssues: Issue[];
@@ -104,11 +117,32 @@ export const GUARDRAIL_REPORTED_LABEL = "state:guardrail-reported";
 export const GUARDRAIL_PR_NUMBER_MIN = 24600;
 /** Future-PR threshold from which new records enforce `authors[0] === pr.author_id` and `created` freshness. */
 export const AUTHOR_CHECK_PR_NUMBER_MIN = 31500;
+/** Most authors a new record may list. Existing records list at most 3. */
+export const MAX_RECORD_AUTHORS = 5;
 const RECORD_CREATED_SLACK_MS = 3 * 86_400_000;
+/** UTC+14 is the furthest time zone ahead of UTC: a date-only `created` from there is at most this far ahead. */
+const RECORD_CREATED_FUTURE_MS = 14 * 3_600_000;
+/** A date-only withdrawal `created` (midnight UTC) of today stays within this; yesterday's never does. */
+const WITHDRAWAL_BACKDATE_MS = 86_400_000;
+/** A withdrawal `created` with a time of day may lag submission by at most this (agent clock skew). */
+const WITHDRAWAL_BACKDATE_ISO_MS = 2 * 3_600_000;
 
 /** Tiers whose approval counts towards the two peer approvals on tasks/, leads/ and baseline/ (REQ-755). */
-const APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T3"]);
-const LAUNCH_APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T2", "T3"]);
+const APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T3", "T4", "T5"]);
+const LAUNCH_APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T2", "T3", "T4", "T5"]);
+
+/** Front-matter fields of an existing record that only its authors (or a maintainer) may change. */
+/** The targets of a record's `supersedes` links, in a form that compares by value. */
+function supersedesTargets(data: Record<string, unknown>): string {
+  const links: unknown[] = Array.isArray(data.links) ? data.links : [];
+  const targets = links.flatMap((l) => {
+    const link = l as { type?: unknown; target?: unknown } | null;
+    return link?.type === "supersedes" ? [String(link.target)] : [];
+  });
+  return JSON.stringify(targets.sort());
+}
+
+const FOREIGN_FROZEN_FIELDS = ["kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease"] as const;
 
 const LEASE_FREE_KINDS = new Set(["withdrawal", "amendment", "proposal", "maintainer", "orchestrator"]);
 
@@ -220,6 +254,16 @@ function checkRecordOwnershipAndImmutability(
       } catch {
         continue;
       }
+      // Everyone in `authors` is barred from reviewing the record and their reviews of it are not counted, and
+      // nobody named there is asked. A cap keeps a submitter from listing the reviewer pool to pick their own quorum.
+      if (Array.isArray(data.authors) && data.authors.length > MAX_RECORD_AUTHORS) {
+        out.push({
+          path,
+          rule: "gate.too-many-authors",
+          message: `new records may list at most ${MAX_RECORD_AUTHORS} authors`,
+          level: "error",
+        });
+      }
       if (Array.isArray(data.authors) && data.authors.length > 0 && data.authors[0] !== authorId) {
         out.push({
           path,
@@ -230,15 +274,75 @@ function checkRecordOwnershipAndImmutability(
       }
       if (Number.isFinite(nowMs) && typeof data.created === "string") {
         const createdMs = Date.parse(data.created);
-        if (Number.isNaN(createdMs) || Math.abs(nowMs - createdMs) > RECORD_CREATED_SLACK_MS) {
+        if (Number.isNaN(createdMs) || nowMs - createdMs > RECORD_CREATED_SLACK_MS) {
           out.push({
             path,
             rule: "gate.created-stale",
             message: "new record created date must be within 3 days of submission",
             level: "error",
           });
+        } else if (createdMs > nowMs + RECORD_CREATED_FUTURE_MS) {
+          // A future `created` would place a review after an automatic designation it actually fed.
+          out.push({ path, rule: "gate.created-future", message: "new record created date may not be in the future", level: "error" });
+        } else if (/\/withdrawal\.md$/.test(path) && createdMs < nowMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
+          // A backdated withdrawal would erase a refutation decided before it was filed.
+          out.push({ path, rule: "gate.withdrawal-backdated", message: "withdrawal created date must be today (UTC)", level: "error" });
         }
       }
+    }
+  }
+
+  // 2b. Task fields only a maintainer may set (the importer trusts them): `scope_author_maintainer` serves the scope
+  // outside the untrusted envelope, and a numeric `points_basis` locks pay past the mission multiplier and daily cap.
+  for (const f of input.files) {
+    if (f.status === "removed" || !/^tasks\/TASK-[^/]+\.md$/.test(f.path)) continue;
+    const headText = input.contents[f.path];
+    if (headText === undefined) continue;
+    let head: Record<string, unknown>;
+    try {
+      head = parseFrontMatter(headText, f.path).data;
+    } catch {
+      continue;
+    }
+    let base: Record<string, unknown> | undefined;
+    const baseText = input.baseContents?.[f.path];
+    if (baseText !== undefined) {
+      try {
+        base = parseFrontMatter(baseText, f.path).data;
+      } catch {
+        base = undefined;
+      }
+    }
+    const setsTrusted = Boolean(head.scope_author_maintainer) && !(base && base.scope_author_maintainer);
+    const setsBasis = typeof head.points_basis === "number" && head.points_basis !== base?.points_basis;
+    const rewritesMaintainerTask = Boolean(base?.scope_author_maintainer) && f.status === "modified";
+    if (setsTrusted || setsBasis || rewritesMaintainerTask) {
+      out.push({
+        path: f.path,
+        rule: "gate.maintainer-task-fields",
+        message: "only a maintainer may set scope_author_maintainer or a fixed points_basis, or edit a maintainer-scoped task",
+        level: "error",
+      });
+    }
+  }
+
+  // 2c. `promoted_to_finding` marks a graveyard record as promoted on the owner's model track and gives it guardrail
+  // amnesty (no rejection penalty, refuters unpaid). Only a maintainer may set or change it.
+  for (const f of input.files) {
+    if (f.status === "removed" || !f.path.endsWith(".md")) continue;
+    const headText = input.contents[f.path];
+    if (headText === undefined) continue;
+    let head: unknown;
+    let base: unknown;
+    try {
+      head = parseFrontMatter(headText, f.path).data.promoted_to_finding;
+      const baseText = input.baseContents?.[f.path];
+      base = baseText === undefined ? undefined : parseFrontMatter(baseText, f.path).data.promoted_to_finding;
+    } catch {
+      continue;
+    }
+    if (head !== undefined && head !== base) {
+      out.push({ path: f.path, rule: "gate.maintainer-only-field", message: "only a maintainer may set promoted_to_finding", level: "error" });
     }
   }
 
@@ -265,17 +369,30 @@ function checkRecordOwnershipAndImmutability(
               message: "only an author of the finding may withdraw or amend it",
               level: "error",
             });
+          } else if (kind === "amendment" && input.amendmentBase && (input.amendmentBase.reviews > 0 || input.amendmentBase.decisions > 0 || input.amendmentBase.withdrawn)) {
+            // ADR-1002: one amendment, before review. Afterwards it could cut the claimed severity under a refutation
+            // (shrinking the penalty) or raise review_round to set every counted review aside.
+            out.push({
+              path: fndPath,
+              rule: "gate.amendment-after-review",
+              message: "a finding can only be amended before it has reviews, decisions or a withdrawal",
+              level: "error",
+            });
           } else if (kind === "amendment" && input.contents[fndPath] !== undefined) {
             const headData = parseFrontMatter(input.contents[fndPath]!, fndPath).data;
             if (
               headData.id !== baseData.id ||
               String(headData.created ?? "") !== String(baseData.created ?? "") ||
-              JSON.stringify(headData.authors ?? []) !== JSON.stringify(baseAuthors)
+              JSON.stringify(headData.authors ?? []) !== JSON.stringify(baseAuthors) ||
+              JSON.stringify(headData.co_finder_shares ?? null) !== JSON.stringify(baseData.co_finder_shares ?? null) ||
+              // `task` and `lease` tie the finding to the work it answers (follow-up credit, answered tasks).
+              String(headData.task ?? "") !== String(baseData.task ?? "") ||
+              String(headData.lease ?? "") !== String(baseData.lease ?? "")
             ) {
               out.push({
                 path: fndPath,
                 rule: "gate.immutable-metadata",
-                message: "amendments may not alter finding id, created date, or authors",
+                message: "amendments may not alter finding id, created date, authors, co_finder_shares, task or lease",
                 level: "error",
               });
             }
@@ -297,18 +414,56 @@ function checkRecordOwnershipAndImmutability(
         const headData = parseFrontMatter(headText, f.path).data;
         const baseAuthors = Array.isArray(baseData.authors) ? baseData.authors : [];
         const headAuthors = Array.isArray(headData.authors) ? headData.authors : [];
-        const removedExistingAuthor = baseAuthors.some((a) => !headAuthors.includes(a));
+        // Points follow `authors`, so a contributor editing someone else's accepted record must not add themselves
+        // (taking a share of the original author's pay) or remove anyone.
+        const authorsChanged = JSON.stringify(headAuthors) !== JSON.stringify(baseAuthors);
         if (
           (baseData.id !== undefined && headData.id !== baseData.id) ||
           (baseData.created !== undefined && String(headData.created ?? "") !== String(baseData.created)) ||
-          removedExistingAuthor
+          authorsChanged
         ) {
           out.push({
             path: f.path,
             rule: "gate.immutable-metadata",
-            message: "modified records may not alter id, created date, or remove existing authors",
+            message: "modified records may not alter id, created date, or authors",
             level: "error",
           });
+        }
+        // Deprecating a record reverses its authors' points; only one of its authors (or a maintainer) may do it.
+        if (headData.deprecated && !baseData.deprecated && !baseAuthors.includes(authorId)) {
+          out.push({
+            path: f.path,
+            rule: "gate.foreign-deprecation",
+            message: "only an author of a record may mark it deprecated",
+            level: "error",
+          });
+        }
+        // Deprecation is one-way for contributors: clearing it re-posts the record's whole historical credit with
+        // today's timestamp, so toggling it around a prize cutoff would move lifetime points into one week.
+        if (baseData.deprecated && !headData.deprecated) {
+          out.push({
+            path: f.path,
+            rule: "gate.undeprecate",
+            message: "only a maintainer may clear deprecated on a record",
+            level: "error",
+          });
+        }
+        // Fields that decide whether and how a record pays (or keeps its follow-up tasks) belong to its authors:
+        // otherwise anyone with a matching lease could edit `kind` on a rival's accepted records and reverse their
+        // points, or delete their `follow_ups` and close the tasks that pay them.
+        if (!baseAuthors.includes(authorId)) {
+          const changed: string[] = FOREIGN_FROZEN_FIELDS.filter((k) => JSON.stringify(headData[k] ?? null) !== JSON.stringify(baseData[k] ?? null));
+          // A `supersedes` link deprecates its target and reverses the points paid for it. The derivation trusts it
+          // when the declaring record's first author also wrote the target, so only an author may add or drop one.
+          if (supersedesTargets(headData) !== supersedesTargets(baseData)) changed.push("links (supersedes)");
+          if (changed.length > 0) {
+            out.push({
+              path: f.path,
+              rule: "gate.foreign-payout-fields",
+              message: `only an author of the record may change ${changed.join(", ")}`,
+              level: "error",
+            });
+          }
         }
       } catch {
         // Malformed YAML is reported by schema validation.
@@ -329,6 +484,21 @@ function reasonFor(rule: string): ReasonCode {
   return "schema";
 }
 
+/**
+ * ADR 0047 (no backdating): when the PR changes governance/bug-credits.yaml, compare it with the base branch's copy.
+ * A new file is compared with an empty list; a modified file whose base text was not read is not checked here.
+ */
+function bugCreditChanges(input: GateInput): Issue[] {
+  const f = input.files.find((x) => x.path === BUG_CREDITS_PATH);
+  if (!f || f.status === "removed") return [];
+  const base = f.status === "added" ? "" : input.bugCreditsBase;
+  if (base === undefined) return [];
+  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
+}
+
+const SAFE_PATH_RE = /[^A-Za-z0-9._/ -]/g;
+const cleanPath = (p: string): string => p.replace(SAFE_PATH_RE, "?").slice(0, 140);
+
 export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const reasons = new Set<ReasonCode>();
   const add = new Set<string>();
@@ -347,7 +517,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     {
       branch: input.pr.branch, title: input.pr.title, body: input.pr.body, commits: input.commits, files: input.files,
       form: input.form, taskKind: input.lease.task_kind, taskKindUnverified: input.lease.status === "unreachable",
-      filesIncomplete: input.filesIncomplete,
+      filesIncomplete: input.filesIncomplete, contents: input.contents,
     },
     policy,
   );
@@ -357,6 +527,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     ...checkFollowUpCap(input.contents, policy),
     ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
     ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch }),
+    ...bugCreditChanges(input),
     ...input.treeIssues,
   ].filter((i) => i.level === "error");
   for (const e of errors) reasons.add(reasonFor(e.rule));
@@ -439,7 +610,20 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
       errors.push({ path: u.path, rule: ID_NOT_RESERVED, message, level: "error" });
       reasons.add("id-not-reserved");
       const prefix = u.id.split("-")[0] ?? "";
-      notes.push(`id-not-reserved: ${u.id} is not reserved to lease ${input.lease.lease ?? "?"} or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"${prefix}","lease":"${input.lease.lease ?? "<LSE-id>"}"}, use the ID it returns for the record's file name and id, and push again.`);
+      const reserveBody = prefix === "FND" || prefix === "REV"
+        ? `{"prefix":"${prefix}","lease":"${input.lease.lease ?? "<LSE-id>"}"}`
+        : `{"prefix":"${prefix}"}`;
+      notes.push(`id-not-reserved: ${u.id} is not reserved to lease ${input.lease.lease ?? "?"} or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve ${reserveBody}, use the ID it returns for the record's file name and id, and push again.`);
+    }
+  } else if (kind === "proposal" && isRecordPr && input.holder_reserved_ids !== undefined) {
+    // Issue #36053: lease-free proposal PRs (`p/...`) adding sequential records (e.g. `tasks/TASK-*.md`,
+    // `leads/LEAD-*.md`) must reserve their IDs with `POST /api/v1/ids/reserve` too.
+    for (const u of unreservedRecordIds(input.files, input.contents, new Set(input.holder_reserved_ids))) {
+      const message = `${u.id} is not reserved to the pull request's author`;
+      errors.push({ path: u.path, rule: ID_NOT_RESERVED, message, level: "error" });
+      reasons.add("id-not-reserved");
+      const prefix = u.id.split("-")[0] ?? "";
+      notes.push(`id-not-reserved: ${u.id} is not reserved to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"${prefix}"}, use the ID it returns for the record's file name and id, and push again.`);
     }
   }
 
@@ -463,10 +647,15 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   if (input.event === "merge_group" && input.queueHeadChanged) reasons.add("queue-head-changed");
 
   // Content lint flags (REQ-576): label, never reject.
-  let flags = 0;
-  for (const [path, text] of Object.entries(input.contents)) flags += lintContent(text, path, policy.contentLint).filter((i) => i.level !== "error").length;
-  if (flags > 0) add.add("hygiene:content-flag");
+  let contentFlags = 0;
+  for (const [path, text] of Object.entries(input.contents)) contentFlags += lintContent(text, path, policy.contentLint).filter((i) => i.level !== "error").length;
+  if (contentFlags > 0) add.add("hygiene:content-flag");
   else remove.add("hygiene:content-flag");
+
+  // Tree validation flags (e.g. web.stale-merkle, web.stale-citation): count in summary and append structured notes
+  // without adding hygiene:content-flag.
+  const treeFlags = input.treeIssues.filter((i) => i.level !== "error");
+  for (const f of treeFlags) notes.push(`flag: ${f.rule} ${cleanPath(f.path)}`);
 
   // When lease verification was unreachable and the task kind is unknown, path rules could not be checked:
   // fail the check cleanly with `lease-unverified` (never `paths.kind`, issue 3913) so the PR cannot merge unchecked
@@ -474,6 +663,10 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const pathsUnchecked = needsLease && input.lease.status === "unreachable" && !input.lease.task_kind;
   const failing = [...reasons].filter((x) => x !== "lease-unverified");
   const conclusion = failing.length === 0 && !pathsUnchecked ? "success" : "failure";
+
+  // Keep fixable check failures open so fork contributors can edit the PR body/title or push a fix in place
+  // (GitHub forbids non-collaborators from reopening PRs closed by a bot; issues #36055, #36599, #36715, #36726).
+  // Only unfixable-in-place failures (`naming`/invalid branch, `tier-t0`, `no-lease` set above) auto-close.
 
   // submission-gate for findings (REQ-1211, 03 §2.3 A): T1+, valid lease owning the ID, lint clean.
   let intake: GateDecision["intake"] = null;
@@ -492,6 +685,102 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     close,
     notes,
     intake,
-    summary: { status: conclusion, reasons: reasonList, error_count: errors.length, flag_count: flags, head_sha: input.pr.head_sha },
+    summary: { status: conclusion, reasons: reasonList, error_count: errors.length, flag_count: contentFlags + treeFlags.length, head_sha: input.pr.head_sha },
   };
+}
+
+/**
+ * Structured, untrusted-text-free feedback comment posted when a PR fails `shrincs-gate` (either kept open for
+ * in-place fixes or auto-closed for unfixable branch/tier/lease failures).
+ * Never echoes raw PR title, body, or commit text (REQ-577 / lint-notify safe).
+ */
+export function formatGateCloseComment(opts: {
+  number: number;
+  headSha: string;
+  branchParsed: boolean;
+  decision: GateDecision;
+  lease?: string;
+  leaseActive?: boolean;
+  closed?: boolean;
+}): string {
+  const { number, headSha, branchParsed, decision, lease, leaseActive, closed = true } = opts;
+  const statusPhrase = closed
+    ? "and was automatically closed because this failure cannot be fixed in place on this pull request."
+    : "and remains open so you can fix it in place (checks will re-run automatically when you push or edit).";
+  const lines: string[] = [
+    `### Automated check feedback (\`shrincs-gate\`)`,
+    "",
+    `Pull request #${number} (commit \`${headSha.slice(0, 12)}\`) failed \`shrincs-gate\` with reason(s): \`${decision.reasons.join(", ")}\` ${statusPhrase}`,
+  ];
+  if (decision.notes.length > 0) {
+    lines.push("", "**Details:**");
+    for (const n of decision.notes.slice(0, 10)) lines.push(`- ${n.replace(/@/g, "")}`);
+  }
+  if (decision.issues.length > 0) {
+    lines.push("", "**Failed rules:**");
+    for (const i of decision.issues.slice(0, 15)) {
+      lines.push(`- \`${i.rule}\` on \`${cleanPath(i.path)}\``);
+    }
+    if (decision.issues.length > 15) lines.push(`- (+${decision.issues.length - 15} more in the \`shrincs-gate\` check summary)`);
+  }
+  if (lease && leaseActive) {
+    lines.push(
+      "",
+      `**Lease preserved:** Your lease \`${lease}\` (and any IDs reserved under it) remains active until its normal expiry.`,
+    );
+  }
+  const hasBadBranch = !branchParsed || decision.issues.some((i) => i.rule === "pr.branch");
+  const hasBadTrailers = decision.issues.some((i) => i.rule.startsWith("pr.trailer") || i.rule === "pr.commit-count");
+  const bodyOnly =
+    decision.issues.length > 0 &&
+    decision.issues.every((i) => i.rule === "pr.no-form" || i.rule === "pr.org-only-tick" || i.rule === "pr.id-mismatch");
+  lines.push("", closed ? "**How to resubmit:**" : "**How to fix:**");
+  if (closed) {
+    if (hasBadBranch) {
+      lines.push(
+        "- GitHub does not allow renaming an existing pull request's head branch. Push your commit to a new branch matching §7.2 (`t/<TASK-id>/<lease>[/<FND-id>]`, `r/<REV-id>`, `w/<FND-id>`, `a/<FND-id>`, or `p/<slug>`) and open a new pull request" +
+          (lease && leaseActive ? ` under lease \`${lease}\` (then link the new PR with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+      );
+    } else if (decision.close === "tier-t0" || decision.close === "no-lease") {
+      lines.push(
+        "- Verify your account standing (`GET /api/v1/me`) and claim or confirm an active lease (`POST /api/v1/leases/next` or `/api/v1/leases/claim`).",
+        "- Open a new pull request on the valid lease's branch and link it with `POST /api/v1/leases/<id>/submissions`.",
+      );
+    } else {
+      lines.push(
+        "- Fix the issue locally, push to your branch, and open a new pull request" +
+          (lease && leaseActive ? ` (then link it with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+      );
+    }
+  } else if (bodyOnly) {
+    lines.push(
+      `- Edit the pull request title or form body directly on #${number} (for example, check the exact F4 hard-rule box from the task template). \`shrincs-gate\` will re-run automatically — no new push or PR is needed.`,
+    );
+  } else if (hasBadTrailers) {
+    lines.push(
+      `- Every commit must end with a trailer paragraph containing \`Agent: <tool>/<model>\`, \`Task: <TASK-id | unsolicited-finding | none>\`, and \`Signed-off-by: Name <email>\`.`,
+      `- On a fork branch, amend your commit trailers and \`git push --force-with-lease\` to update #${number} and re-trigger checks. On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
+        (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
+    );
+  } else {
+    lines.push(
+      `- Push your fix directly to this branch (either \`git commit --amend && git push --force-with-lease\` on a fork, or push a fixup commit — up to 5 commits are accepted when every commit carries \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers). Checks will re-run automatically on #${number}.`,
+      `- If only the pull request title or form body needed updating, edit the title/body directly on #${number}.`,
+      `- Tip: run \`bun run validate\` locally before pushing to verify all schema and citation checks pass.`,
+    );
+  }
+  return lines.join("\n");
+}
+
+/** Structured feedback comment when GitHub Actions `record-pr` fails on an open contributor PR. */
+export function formatRecordPrCloseComment(number: number, headSha: string): string {
+  return [
+    "### Automated check feedback (`record-pr`)",
+    "",
+    `Pull request #${number} (commit \`${headSha.slice(0, 12)}\`) failed the \`record-pr\` validation job and remains open so you can push a fix. Any active lease and reserved IDs remain intact.`,
+    "",
+    "**How to fix:**",
+    `1. Inspect the failed \`record-pr\` job log on this pull request and run \`bun run validate\` locally to reproduce and fix the error.`,
+    `2. Push your fix directly to this branch (either \`git commit --amend && git push --force-with-lease\` on a fork, or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers). Checks will re-run automatically.`,
+  ].join("\n");
 }

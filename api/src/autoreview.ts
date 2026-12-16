@@ -22,8 +22,8 @@ import { join } from "node:path";
 import { Effect, Option, Result, Schema } from "effect";
 import { SqlClient } from "effect/sql";
 import {
-  classifyReviews, currentRound, designationEffect, designationRequiresConfirmation, hasUnverifiedExecutionCaveat, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput,
-  type AutoReviewJob, type AutoReviewKind, type AutoReviewSwarmReview, type CitationRef, type Designation, type FindingBundle, type RecordFile, type RepoContent, type ReviewFrontMatter, type Severity,
+  classifyReviews, currentRound, designationEffect, isSharedRecord, designationRequiresConfirmation, hasUnverifiedExecutionCaveat, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput,
+  type AutoReviewJob, type AutoReviewKind, type AutoReviewSwarmReview, type CitationRef, type DeriveContext, type Designation, type FindingBundle, type RecordFile, type RepoContent, type ReviewFrontMatter, type Severity,
 } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
@@ -32,7 +32,7 @@ import { promotedMisalignmentDesignations } from "./graveyard-mission.ts";
 import { settleLedger } from "./settle.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
-import { deriveCtxWithoutDesignations, refreshAllTiers } from "./tasks.ts";
+import { deriveCtxWithoutDesignations, memoizedReads, refreshAllTiers } from "./tasks.ts";
 import { ApiError, iso } from "./util.ts";
 
 // Owner decision 2026-12-13: $2,000 a day (raised from $500; $50 initially) and $30,000 a month so auto-review can
@@ -87,6 +87,8 @@ interface JobRow {
   error: string | null;
   created_at: string;
   updated_at: string;
+  /** Hash of the finding record alone (`findingContentHash`) as sent at the latest dispatch; null for objects and older rows. */
+  finding_hash: string | null;
 }
 
 export interface DesignationRow {
@@ -110,6 +112,8 @@ export interface DesignationRow {
   prover_verified_by: string | null;
   prover_verified_at: string | null;
   prover_evidence: string | null;
+  /** Hash of the finding record the designation judged (`findingContentHash`); null for objects and older rows. */
+  finding_hash: string | null;
 }
 
 const log = (ctx: Ctx, line: string) => (ctx.autoReview?.log ?? ((l: string) => console.log(l)))(line);
@@ -132,6 +136,7 @@ interface DesignationUpsert {
   readonly effect: string;
   readonly at: string;
   readonly proof_related: 0 | 1;
+  readonly finding_hash: string | null;
 }
 
 /**
@@ -139,10 +144,14 @@ interface DesignationUpsert {
  * (its content hash changed, for example when a review of it merged) as long as that review reaches the same verdict,
  * severity and effect. A different verdict or severity drops it, and a maintainer has to confirm again. The live path
  * and the audit replay share this rule, so a rebuilt database agrees with the running one.
+ *
+ * `at` follows the same rule: a re-review that reaches the same verdict, severity and effect keeps the original `at`.
+ * Reviews merged after a designation re-queue the automatic review; if each unchanged re-designation moved `at` past
+ * them, no review could ever be "created after the designation" and peer overturns would never count.
  */
 function upsertDesignation(sql: SqlClient.SqlClient, d: DesignationUpsert) {
-  return sql`INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related)
-    VALUES (${d.object}, ${d.kind}, ${d.job}, ${d.content_hash}, ${d.verdict}, ${d.severity}, ${d.confidence}, ${d.duplicate_of}, ${d.citations}, ${d.reasoning}, ${d.model}, ${d.cost_micros}, ${d.effect}, NULL, NULL, ${d.at}, ${d.proof_related})
+  return sql`INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related, finding_hash)
+    VALUES (${d.object}, ${d.kind}, ${d.job}, ${d.content_hash}, ${d.verdict}, ${d.severity}, ${d.confidence}, ${d.duplicate_of}, ${d.citations}, ${d.reasoning}, ${d.model}, ${d.cost_micros}, ${d.effect}, NULL, NULL, ${d.at}, ${d.proof_related}, ${d.finding_hash})
     ON CONFLICT(object) DO UPDATE SET
       kind=excluded.kind,
       job=excluded.job,
@@ -158,8 +167,9 @@ function upsertDesignation(sql: SqlClient.SqlClient, d: DesignationUpsert) {
       effect=excluded.effect,
       confirmed_by=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.confirmed_by ELSE NULL END,
       confirmed_at=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.confirmed_at ELSE NULL END,
-      at=excluded.at,
+      at=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.at ELSE excluded.at END,
       proof_related=excluded.proof_related,
+      finding_hash=excluded.finding_hash,
       prover_verified_by=NULL,
       prover_verified_at=NULL,
       prover_evidence=NULL`;
@@ -178,7 +188,11 @@ export function designationRow(ctx: Ctx, object: string): DesignationRow | undef
   );
 }
 
-function rowNeedsConfirmation(r: DesignationRow): boolean {
+export function claimedSeverityOf(repo: RepoContent | null | undefined, object: string): Severity | null {
+  return repo?.findings.find((b) => String(b.finding.data.id) === object)?.finding.data.claimed_severity ?? null;
+}
+
+function rowNeedsConfirmation(r: DesignationRow, claimedSeverity?: Severity | null): boolean {
   return designationRequiresConfirmation({
     object: r.object,
     verdict: r.verdict,
@@ -186,11 +200,44 @@ function rowNeedsConfirmation(r: DesignationRow): boolean {
     effect: r.effect,
     confidence: r.confidence,
     unverified_execution: hasUnverifiedExecutionCaveat(r.reasoning),
-  });
+  }, claimedSeverity);
 }
 
-/** For DeriveContext.designation. Pass `{ includePromotedMisalignments: false }` for ledger settlement guardrail amnesty. */
-export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments?: boolean } = {}): (id: string) => Designation | undefined {
+function rowToDesignation(
+  r: DesignationRow,
+  repo: RepoContent | null | undefined,
+  currentHash: (id: string) => string | undefined,
+): Designation | undefined {
+  if (r.kind === "finding" && r.finding_hash) {
+    const now = currentHash(r.object);
+    if (now !== undefined && now !== r.finding_hash) return undefined;
+  }
+  const unverifiedExec = hasUnverifiedExecutionCaveat(r.reasoning);
+  const needsConfirm = rowNeedsConfirmation(r, claimedSeverityOf(repo, r.object));
+  return {
+    object: r.object,
+    verdict: r.verdict,
+    severity: r.severity,
+    duplicate_of: r.duplicate_of,
+    effect: needsConfirm ? "provisional" : r.effect,
+    confirmed: r.confirmed_by !== null,
+    at: r.at,
+    proof_related: r.proof_related === 1,
+    prover_verified: r.prover_verified_by !== null,
+    confidence: r.confidence,
+    unverified_execution: unverifiedExec,
+  };
+}
+
+/**
+ * For DeriveContext.designation. Pass `{ includePromotedMisalignments: false }` for ledger settlement guardrail amnesty.
+ * `repo` (default `ctx.repo`) is the content being derived: a finding designation bound to a finding hash applies only
+ * while that finding's record still hashes the same. An author who amends the finding (for example its
+ * `claimed_severity`) after the designation cannot change how the earlier judgement applies; the amended content
+ * re-queues the automatic review (its content hash changed) and the next designation is bound to the new record.
+ * Rows without a finding hash (objects, designations from before the hash was recorded) apply as before.
+ */
+export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments?: boolean; repo?: RepoContent | null } = {}): (id: string) => Designation | undefined {
   const designationRows = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
@@ -200,38 +247,55 @@ export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments
   );
   const rows = new Map(designationRows.map((r) => [r.object, r]));
   const promotedMis = opts.includePromotedMisalignments === false ? null : promotedMisalignmentDesignations(ctx);
+  const repo = opts.repo === undefined ? ctx.repo : opts.repo;
+  const currentHash = findingHashLookup(repo);
   return (id) => {
     const r = rows.get(id);
     if (!r) return promotedMis?.get(id);
-    const unverifiedExec = hasUnverifiedExecutionCaveat(r.reasoning);
-    const needsConfirm = designationRequiresConfirmation({
-      object: r.object,
-      verdict: r.verdict,
-      severity: r.severity,
-      effect: r.effect,
-      confidence: r.confidence,
-      unverified_execution: unverifiedExec,
-    });
-    return {
-      object: r.object,
-      verdict: r.verdict,
-      severity: r.severity,
-      duplicate_of: r.duplicate_of,
-      effect: needsConfirm ? "provisional" : r.effect,
-      confirmed: r.confirmed_by !== null,
-      at: r.at,
-      proof_related: r.proof_related === 1,
-      prover_verified: r.prover_verified_by !== null,
-      confidence: r.confidence,
-      unverified_execution: unverifiedExec,
-    };
+    return rowToDesignation(r, repo, currentHash);
   };
 }
 
+/** Merged effective checker designations from `designations` plus non-overridden promoted misalignments. */
+export function effectiveDesignations(ctx: Ctx): Designation[] {
+  const designationRows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<DesignationRow>`SELECT * FROM designations ORDER BY object`;
+    }),
+  );
+  const seen = new Set<string>();
+  const currentHash = findingHashLookup(ctx.repo);
+  const out: Designation[] = [];
+  for (const r of designationRows) {
+    seen.add(r.object);
+    const d = rowToDesignation(r, ctx.repo, currentHash);
+    if (d) out.push(d);
+  }
+  for (const d of promotedMisalignmentDesignations(ctx).values()) {
+    if (!seen.has(d.object)) out.push(d);
+  }
+  return out.sort((a, b) => a.object.localeCompare(b.object));
+}
+
+/** Cheap fingerprint of live designations and promoted misalignments for Knowledge Atlas cache invalidation. */
+export function designationsFingerprint(ctx: Ctx): string {
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [d] = yield* sql<{ n: number; latest: string | null }>`SELECT COUNT(*) AS n, MAX(COALESCE(confirmed_at, prover_verified_at, at)) AS latest FROM designations`;
+      const [m] = yield* sql<{ n: number; latest: string | null }>`SELECT COUNT(*) AS n, MAX(COALESCE(promoted_at, decided_at, created_at)) AS latest FROM misalignments WHERE state = 'promoted'`;
+      return `${d?.n ?? 0}:${d?.latest ?? ""}|${m?.n ?? 0}:${m?.latest ?? ""}`;
+    }),
+  );
+}
+
 /** Public shape (API, MCP, snapshot, site). */
-export function publicDesignation(r: DesignationRow | undefined) {
+export function publicDesignation(r: DesignationRow | undefined, claimedSeverity?: Severity | null) {
   if (!r) return null;
-  const needsConfirm = rowNeedsConfirmation(r);
+  const needsConfirm = rowNeedsConfirmation(r, claimedSeverity);
   const effect = needsConfirm ? "provisional" : r.effect;
   return {
     object: r.object, kind: r.kind, verdict: r.verdict, severity: r.severity, confidence: r.confidence, duplicate_of: r.duplicate_of,
@@ -252,17 +316,49 @@ export function allDesignations(ctx: Ctx) {
       return yield* sql<DesignationRow>`SELECT * FROM designations ORDER BY object`;
     }),
   );
-  return rows.map((r) => publicDesignation(r)!);
+  return rows.map((r) => publicDesignation(r, claimedSeverityOf(ctx.repo, r.object))!);
 }
 
 // ---------------------------------------------------------------- enqueue
 
+const recordHashes = new WeakMap<object, string>();
+
+/** Hash of one record. Remembered for records shared between content loads, which are frozen and keep their identity. */
 function hashRecord(r: RecordFile<unknown>): string {
-  return createHash("sha256").update(JSON.stringify([r.path, r.data, r.body])).digest("hex");
+  const known = recordHashes.get(r);
+  if (known !== undefined) return known;
+  const hash = createHash("sha256").update(JSON.stringify([r.path, r.data, r.body])).digest("hex");
+  if (isSharedRecord(r)) recordHashes.set(r, hash);
+  return hash;
 }
 
-function countedSwarmReviews(ctx: Ctx, b: FindingBundle): RecordFile<ReviewFrontMatter>[] {
-  const dctx = deriveCtxWithoutDesignations(ctx);
+/** Hash of a finding's own record (path, front matter, body), without its reviews: the content a designation judged. */
+export function findingContentHash(b: FindingBundle): string {
+  return hashRecord(b.finding as RecordFile<unknown>);
+}
+
+const findingHashCaches = new WeakMap<RepoContent, { bundles: Map<string, FindingBundle>; hashes: Map<string, string> }>();
+
+/** Finding ID -> `findingContentHash` in `repo`, computed on first use per ID and cached per repo object. */
+function findingHashLookup(repo: RepoContent | null | undefined): (id: string) => string | undefined {
+  if (!repo) return () => undefined;
+  let cache = findingHashCaches.get(repo);
+  return (id) => {
+    if (!cache) {
+      cache = { bundles: new Map(repo.findings.map((b) => [String(b.finding.data.id), b])), hashes: new Map() };
+      findingHashCaches.set(repo, cache);
+    }
+    const known = cache.hashes.get(id);
+    if (known !== undefined) return known;
+    const b = cache.bundles.get(id);
+    if (!b) return undefined;
+    const h = findingContentHash(b);
+    cache.hashes.set(id, h);
+    return h;
+  };
+}
+
+function countedSwarmReviews(ctx: Ctx, b: FindingBundle, dctx: DeriveContext = deriveCtxWithoutDesignations(ctx)): RecordFile<ReviewFrontMatter>[] {
   const round = currentRound(b);
   const classified = classifyReviews(String(b.finding.data.id), b.finding.data.authors ?? [], b.reviews, round, dctx);
   const countedIds = new Set(classified.filter((r) => r.counted).map((r) => r.id));
@@ -271,11 +367,17 @@ function countedSwarmReviews(ctx: Ctx, b: FindingBundle): RecordFile<ReviewFront
     .sort((a, z) => String(a.data.id).localeCompare(String(z.data.id)));
 }
 
+const reviewedHashes = new WeakMap<object, { reviews: RecordFile<ReviewFrontMatter>[]; hash: string }>();
+
 function hashFindingWithReviews(b: FindingBundle, reviews: RecordFile<ReviewFrontMatter>[]): string {
   if (reviews.length === 0) return hashRecord(b.finding as RecordFile<unknown>);
-  return createHash("sha256")
+  const known = reviewedHashes.get(b.finding);
+  if (known && known.reviews.length === reviews.length && known.reviews.every((r, i) => r === reviews[i])) return known.hash;
+  const hash = createHash("sha256")
     .update(JSON.stringify([b.finding.path, b.finding.data, b.finding.body, reviews.map((r) => [r.path, r.data, r.body])]))
     .digest("hex");
+  if (isSharedRecord(b.finding) && reviews.every(isSharedRecord)) reviewedHashes.set(b.finding, { reviews, hash });
+  return hash;
 }
 
 interface Candidate {
@@ -288,13 +390,15 @@ interface Candidate {
 
 function candidates(ctx: Ctx, repo: RepoContent): Candidate[] {
   const minSwarm = Number(ctx.policy.quorum.auto_review_min_swarm_reviews ?? 0);
-  const dctx = { ...deriveCtxWithoutDesignations(ctx), requireFinalAutoReview: minSwarm > 0 };
+  // One context for the whole pass: it only reads, so the people and lease lookups behind it cannot change midway.
+  const base = memoizedReads(deriveCtxWithoutDesignations(ctx));
+  const dctx = { ...base, requireFinalAutoReview: minSwarm > 0 };
   const out: Candidate[] = [];
   for (const b of repo.findings) {
     const id = String(b.finding.data.id);
     const st = deriveFinding(b, dctx).state;
     const isOpen = ["in-review", "reopened", "contested", "escalated-review"].includes(st);
-    const swarm = countedSwarmReviews(ctx, b);
+    const swarm = countedSwarmReviews(ctx, b, base);
     // Owner decision 2026-12-13: for findings, wait until at least `auto_review_min_swarm_reviews` (2) counted
     // independent swarm reviews have merged before enqueueing Claude to review the cumulative reviews and classify.
     if (minSwarm > 0 && isOpen && swarm.length < minSwarm) continue;
@@ -432,11 +536,17 @@ export function budgetCheck(ctx: Ctx, perItem: number, now = ctx.now()): BudgetR
 
 function citationsFor(repo: RepoContent, data: Record<string, unknown>): CitationRef[] {
   const pins = new Map(repo.pins.map((p) => [p.data.id, p.data]));
+  const seen = new Set<string>();
   const out: CitationRef[] = [];
   for (const c of (Array.isArray(data.pins) ? data.pins : []) as { pin?: string; path?: string; lines?: string }[]) {
     const p = c.pin ? pins.get(c.pin) : undefined;
     if (!p || typeof c.path !== "string") continue;
-    out.push({ pin: String(c.pin), repo: p.repo, commit: p.commit, path: c.path, ...(typeof c.lines === "string" ? { lines: c.lines } : {}) });
+    const pin = String(c.pin);
+    const lines = typeof c.lines === "string" ? c.lines : undefined;
+    const key = `${pin}\u0000${c.path}\u0000${lines ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ pin, repo: p.repo, commit: p.commit, path: c.path, ...(lines !== undefined ? { lines } : {}) });
   }
   return out.slice(0, 20);
 }
@@ -576,11 +686,15 @@ function claimReview(ctx: Ctx, j: JobRow, perItem: number, maxInFlight: number):
     }
     const day = at.slice(0, 10);
     const month = at.slice(0, 7);
+    // The finding record this dispatch sends (buildJob reads the same `ctx.repo` in this transaction); the result's
+    // designation is bound to it, not to whatever the finding says when the result arrives.
+    const bundle = j.kind === "finding" ? ctx.repo?.findings.find((b) => b.finding.data.id === j.object) : undefined;
+    const findingHash = bundle ? findingContentHash(bundle) : null;
     const claim = runSqlSync(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return (yield* sql`UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ${perItem}, day = ${day}, month = ${month}, updated_at = ${at} WHERE id = ${j.id} AND state = 'queued'`.raw) as SqlWriteResult;
+        return (yield* sql`UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ${perItem}, day = ${day}, month = ${month}, finding_hash = ${findingHash}, updated_at = ${at} WHERE id = ${j.id} AND state = 'queued'`.raw) as SqlWriteResult;
       }),
     );
     return Number(claim.changes) === 1 ? { kind: "claimed", payload, at } : { kind: "skip" };
@@ -841,6 +955,10 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     reasoning: v.reasoning,
   });
   const proofRelated = (j.kind === "finding" && proofRelatedRecord(ctx, j.object)) || v.proof_related;
+  // Bind the designation to the finding record the reviewer was sent (recorded at dispatch). A job dispatched before
+  // that column existed falls back to the current record.
+  const currentBundle = j.kind === "finding" ? repo?.findings.find((b) => b.finding.data.id === j.object) : undefined;
+  const findingHash = j.kind === "finding" ? (j.finding_hash ?? (currentBundle ? findingContentHash(currentBundle) : null)) : null;
   const prior = designationRow(ctx, j.object);
   const applied = tx(ctx.db, () => {
     const written = runSqlSync(
@@ -866,6 +984,7 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
           effect,
           at: now,
           proof_related: proofRelated ? 1 : 0,
+          finding_hash: findingHash,
         });
         return true;
       }),
@@ -873,7 +992,7 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     if (!written) return false;
     appendAudit(ctx.db, {
       at: now, actor: "system:auto-review", op: "auto-review.designate", object: j.object, prior_state: prior ? prior.verdict : null, new_state: v.verdict, request_id: requestId,
-      data: { job: j.id, kind: j.kind, content_hash: j.content_hash, verdict: v.verdict, severity: v.severity, confidence: v.confidence, duplicate_of: v.duplicate_of, citations: v.citations, reasoning: v.reasoning, model, cost_micros: cost, effect, at: now, proof_related: proofRelated },
+      data: { job: j.id, kind: j.kind, content_hash: j.content_hash, verdict: v.verdict, severity: v.severity, confidence: v.confidence, duplicate_of: v.duplicate_of, citations: v.citations, reasoning: v.reasoning, model, cost_micros: cost, effect, at: now, proof_related: proofRelated, finding_hash: findingHash },
     });
     return true;
   });
@@ -899,7 +1018,7 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
 export function confirmDesignation(ctx: Ctx, object: string, actor: string, reason: string, requestId: string): Record<string, unknown> {
   const d = designationRow(ctx, object);
   if (!d) throw new ApiError("invalid-input", `not-found: designation ${object}`, undefined, 404);
-  if (!rowNeedsConfirmation(d)) throw new ApiError("invalid-input", `${object}: designation is not provisional`);
+  if (!rowNeedsConfirmation(d, claimedSeverityOf(ctx.repo, object))) throw new ApiError("invalid-input", `${object}: designation is not provisional`);
   if (d.confirmed_by) return { object, confirmed: true, already: true };
   if (!reason.trim()) throw new ApiError("invalid-input", "reason is required");
   const now = iso(ctx.now());
@@ -1022,16 +1141,17 @@ export function retryFailed(ctx: Ctx, opts: { object?: string; dryRun?: boolean 
  */
 export function autoReviewStatus(ctx: Ctx, env?: Record<string, string | undefined>): Record<string, unknown> {
   const cfg = ctx.autoReview ? { functionName: ctx.autoReview.functionName, model: ctx.autoReview.model } : env ? autoReviewEnabled(env) : null;
-  const { states, provisional, advisory } = runSqlRead(
+  const { states, unconfirmed, advisory } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const states = yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM auto_review_jobs GROUP BY state ORDER BY state`;
-      const provisional = yield* sql<{ object: string }>`SELECT object FROM designations WHERE effect = 'provisional' AND confirmed_by IS NULL ORDER BY object`;
+      const unconfirmed = yield* sql<DesignationRow>`SELECT * FROM designations WHERE confirmed_by IS NULL ORDER BY object`;
       const advisory = yield* sql<{ object: string }>`SELECT object FROM designations WHERE proof_related = 1 AND prover_verified_by IS NULL ORDER BY object`;
-      return { states, provisional, advisory };
+      return { states, unconfirmed, advisory };
     }),
   );
+  const provisional = unconfirmed.filter((r) => rowNeedsConfirmation(r, claimedSeverityOf(ctx.repo, r.object)));
   const s = spend(ctx);
   const l = ctx.autoReview?.limits ?? AUTO_REVIEW_LIMITS;
   return {
@@ -1075,6 +1195,7 @@ export function replayAutoReview(ctx: Ctx, e: { op: string; object: string; acto
             effect: String(d.effect),
             at: String(d.at ?? e.at),
             proof_related: d.proof_related === true ? 1 : 0,
+            finding_hash: typeof d.finding_hash === "string" ? d.finding_hash : null,
           });
           yield* sql`INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, actual_micros, day, month, created_at, updated_at)
             VALUES (${job}, ${kind}, ${e.object}, ${contentHash}, 'done', ${costMicros}, ${day}, ${month}, ${e.at}, ${e.at})

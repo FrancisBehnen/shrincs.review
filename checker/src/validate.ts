@@ -1,5 +1,7 @@
 // Repo-wide validation: schemas, IDs, pins, typed links, cycles, required links, content and quote lints.
 // Used by the CLI (REQ-565) and by the hygiene gate on a PR's merged tree.
+import type { Designation } from "./auto-review.ts";
+import { campaignById, validateCampaigns } from "./campaigns.ts";
 import { recordContentSha256, validateKnowledgeWeb } from "./knowledge-web.ts";
 import { checkPlainWriting, checkPlainWritingAll } from "./plain-writing.ts";
 import { checkImplementerContext, type ImplementerContextIndex } from "./implementer-context.ts";
@@ -174,7 +176,7 @@ const EMPTY_PRECHECKED: PrecheckedRecord = {
  * checkNodePinCitations) so cross-record checks keep only what they actually inspect. Must only be called after
  * per-record checks finish.
  */
-function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
+export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw as Record<string, unknown>;
   if (kind === "person" || kind === "withdrawal") return {};
   if (kind === "baseline-pin") return raw as Record<string, unknown>;
@@ -223,6 +225,11 @@ function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unkn
       copy("targets");
       copy("pins");
       copy("parent");
+      copy("campaign");
+      copy("follow_up_depth");
+      copy("max_follow_up_depth");
+      copy("follow_up_min");
+      copy("follow_up_max");
       break;
     case "finding":
       copy("authors");
@@ -276,6 +283,7 @@ function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unkn
       copy("targets");
       copy("pins");
       copy("lease");
+      copy("task");
       copy("promoted_to_finding");
       copy("created");
       break;
@@ -360,6 +368,8 @@ export interface ValidateOptions {
   implementerContext?: ImplementerContextIndex;
   /** Live effective tiers from the Task API (person id → Tier), overriding the governance-only fallback (issue 2890). */
   tiers?: ReadonlyMap<number, Tier>;
+  /** Live auto-review designations from the Task API (object id → Designation), used by knowledge-web staleness checks. */
+  designations?: ReadonlyMap<string, Designation>;
   /** Reuse parsed records and per-record check results between calls (a warm gate instance). Output is unchanged. */
   cache?: RecordCache;
   /** Per-record checks already run while loading, for records whose body/front matter were compacted (streamChecksWhileLoading). */
@@ -408,10 +418,20 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
       issues.push(err(rec.path, "agent.guardrail_encountered.required", "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15"));
     }
   }
+  const campaignsById = campaignById(repo.campaigns);
   for (const t of repo.tasks) {
     const n = /^TASK-(\d+)$/.exec(String(t.data.id ?? ""));
     if (n && Number(n[1]) > GENERATED_TASK_ID_FLOOR) {
       issues.push(err(t.path, "task.id-range", `task IDs above TASK-${GENERATED_TASK_ID_FLOOR} are reserved for tasks the Task API generates`));
+    }
+    if (typeof t.data.campaign === "string" && !campaignsById.has(t.data.campaign)) {
+      issues.push(err(t.path, "task.campaign-unknown", `campaign "${t.data.campaign}" has no manifest at campaigns/${t.data.campaign}/campaign.yaml`));
+    }
+    if (typeof t.data.follow_up_min === "number" && typeof t.data.follow_up_max === "number" && t.data.follow_up_min > t.data.follow_up_max) {
+      issues.push(err(t.path, "task.follow-up-bounds", `follow_up_min (${t.data.follow_up_min}) exceeds follow_up_max (${t.data.follow_up_max})`));
+    }
+    if (typeof t.data.follow_up_depth === "number" && typeof t.data.max_follow_up_depth === "number" && t.data.follow_up_depth > t.data.max_follow_up_depth) {
+      issues.push(err(t.path, "task.follow-up-depth", `follow_up_depth (${t.data.follow_up_depth}) exceeds max_follow_up_depth (${t.data.max_follow_up_depth})`));
     }
   }
   // Non-finding reviews/decisions must not sit at the top level for findings (§3 REV-, DEC-).
@@ -460,6 +480,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...checkPlainWritingAll(repo));
   }
   issues.push(...validateGovernance(repo.governance));
+  issues.push(...validateCampaigns(repo.campaigns, repo.pins));
   issues.push(...validatePointsPolicy(policy));
   issues.push(...validateThroughput(policy, repo.governance));
   issues.push(...checkBaselineCurrent(repo));
@@ -480,9 +501,14 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...checkCycles(links, policy, index));
     issues.push(...checkRequiredLinks(index, links));
   }
-  issues.push(...validateFollowUps(repo, policy, index, opts.cache));
+  issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
-  let streamOpts: { shaByPath: Map<string, string>; webBodyByPath: Map<string, string> } | undefined;
+  const designation = opts.designations ? (id: string) => opts.designations!.get(id) : undefined;
+  let streamOpts: {
+    shaByPath?: Map<string, string>;
+    webBodyByPath?: Map<string, string>;
+    designation?: (id: string) => Designation | undefined;
+  } | undefined;
   if (opts.prechecked) {
     const shaByPath = new Map<string, string>();
     const webBodyByPath = new Map<string, string>();
@@ -491,7 +517,9 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
       if (done?.sha256) shaByPath.set(rec.path, done.sha256);
       if (done?.webBody !== undefined) webBodyByPath.set(rec.path, done.webBody);
     }
-    streamOpts = { shaByPath, webBodyByPath };
+    streamOpts = { shaByPath, webBodyByPath, designation };
+  } else if (designation) {
+    streamOpts = { designation };
   }
   issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
   issues.push(...checkPriorWorkCitations(repo, opts.prechecked));
@@ -506,7 +534,12 @@ interface PriorAnchorEntry {
   lease: string | null;
 }
 
-function seqOfRecordId(id: string): number {
+export function prefixOfRecordId(id: string): string {
+  const idx = id.indexOf("-");
+  return idx > 0 ? id.slice(0, idx) : id;
+}
+
+export function seqOfRecordId(id: string): number {
   const m = /-(\d+)$/.exec(id);
   return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
 }
@@ -578,37 +611,52 @@ export function checkPriorWorkCitations(
     const anchors = recordTargetAnchors(d);
     if (anchors.length === 0) continue;
     const recDate = typeof d.created === "string" ? d.created.slice(0, 10) : "";
+    const recPrefix = prefixOfRecordId(id);
     const recSeq = seqOfRecordId(id);
     const recLease = typeof d.lease === "string" && d.lease ? d.lease : null;
 
-    const priorTriggerIds = new Set<string>();
+    const priorOlderDayIds = new Set<string>();
+    const priorSameDayIds = new Set<string>();
     const priorAcceptableIds = new Set<string>();
-    let firstPopulatedAnchor: string | null = null;
+    let firstOlderAnchor: string | null = null;
+    let firstSameDayAnchor: string | null = null;
     for (const a of anchors) {
       for (const e of byAnchor.get(a) ?? []) {
         if (e.id === id) continue;
         if (recLease && e.lease === recLease) continue;
-        const isOlder = (e.date && recDate && e.date < recDate) || (e.date === recDate && e.seq < recSeq);
-        if (!isOlder) continue;
+        const isOlderDay = Boolean(e.date && recDate && e.date < recDate);
+        const sameDay = Boolean(e.date && recDate && e.date === recDate);
+        const samePrefix = prefixOfRecordId(e.id) === recPrefix;
+        const isSameDayEarlierSeq = sameDay && samePrefix && e.seq < recSeq;
+        const isSameDayCrossPrefix = sameDay && !samePrefix;
+        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
         priorAcceptableIds.add(e.id);
         if (e.kind === "finding" || e.kind === "graveyard") {
-          priorTriggerIds.add(e.id);
-          firstPopulatedAnchor ??= a;
+          if (isOlderDay) {
+            priorOlderDayIds.add(e.id);
+            firstOlderAnchor ??= a;
+          } else if (isSameDayEarlierSeq) {
+            priorSameDayIds.add(e.id);
+            firstSameDayAnchor ??= a;
+          }
         }
       }
     }
-    if (priorTriggerIds.size === 0) continue;
+    if (priorOlderDayIds.size === 0 && priorSameDayIds.size === 0) continue;
 
     const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
     const citedAny = mentioned.some((m) => m !== id && priorAcceptableIds.has(m));
     if (!citedAny) {
-      const examples = [...priorTriggerIds].slice(0, 5);
+      const strictOlder = priorOlderDayIds.size > 0;
+      const examples = [...(strictOlder ? priorOlderDayIds : priorSameDayIds)].slice(0, 5);
+      const anchor = (strictOlder ? firstOlderAnchor : firstSameDayAnchor) ?? anchors[0];
       const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
+      const issueFn = strictOlder ? err : flag;
       issues.push(
-        err(
+        issueFn(
           rec.path,
           "prior-work.citation-required",
-          `target ${firstPopulatedAnchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
+          `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
         ),
       );
     }

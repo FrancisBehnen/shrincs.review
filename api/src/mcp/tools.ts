@@ -4,16 +4,18 @@ import { subjectView } from "../implementers.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, envelope, extractMentionedPriorIds, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, recordTargetAnchors, requiresPriorWorkCitation, tokens, validateRecord,
-  type Issue, type LineageTreeNode, type PinFrontMatter, type QuotesPolicy, type RecordKind, type Stratum, type TopicCluster,
+  ALL_SUBLAYER_IDS, STRATA, buildFindingWeb, buildPinMap, checkNodePinCitations, checkPlainWriting, envelope, extractMentionedPriorIds, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, prefixOfRecordId, recordTargetAnchors, requiresGuardrailDisclosure, requiresPriorWorkCitation, seqOfRecordId, tokens, validateRecord,
+  type Issue, type LineageTreeNode, type PinFrontMatter, type PinRef, type QuotesPolicy, type RecordKind, type Severity, type Stratum, type TopicCluster,
 } from "@shrincs/checker";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Ctx } from "../context.ts";
 import { runSqlRead } from "../sqlite-reads.ts";
+import { buildOpenTasksMap, checkTaskClaimability, searchOpenTasks, type SearchOpenTasksOptions } from "../issue-map.ts";
 import { lastSignedProtocolVersion, protocolInfo, statusObject } from "../snapshot.ts";
-import { allTasksPublic, taskPublic, type TaskRow } from "../tasks.ts";
-import { corpus, ENTRY_KINDS, score, type Corpus, type Entry, type EntryKind } from "./corpus.ts";
+import { allTasksPublic, taskPublic, taskRow, type TaskRow } from "../tasks.ts";
+import { parseJson } from "../util.ts";
+import { corpus, ENTRY_KINDS, scorer, type Corpus, type Entry, type EntryKind } from "./corpus.ts";
 import { BODY_MAX_LIMIT, brief, full } from "./views.ts";
 
 export const MCP_SERVER_NAME = "shrincs-review";
@@ -127,24 +129,29 @@ function pinFacts(c: Corpus, pinId: string): { repo: string; commit: string; lan
 }
 
 /** PIN-R1-bip-impl -> bip-impl: the same pinned component across baselines. */
-const pinKey = (id: string): string => id.replace(/^PIN-R\d+-/, "");
+const pinKey = (id: string): string => id.replace(/^PIN-(?:R\d+|EXT)-/, "");
 const samePin = (a: string, b: string): boolean => a === b || (a.startsWith("PIN-") && b.startsWith("PIN-") && pinKey(a) === pinKey(b));
 
 /** Split "PIN-R1-bip-impl:impl/shrincs.py" or "impl/shrincs.py" into a pin (optional) and a path. */
 function parsePathTarget(t: string): { pin: string | null; path: string } | null {
-  const m = /^(PIN-R\d+-[a-z0-9-]+):(.+)$/.exec(t);
+  const m = /^(PIN-(?:R\d+|EXT)-[A-Za-z0-9-]+):(.+)$/.exec(t);
   if (m) return { pin: m[1] as string, path: m[2] as string };
   return t.includes("/") || /\.[a-z0-9]+$/i.test(t) ? { pin: null, path: t } : null;
 }
 
 // ---------------------------------------------------------------- tool registry
 
+export interface ToolCallerAuth {
+  person: number | null;
+  requestId?: string;
+}
+
 export interface ToolDef {
   name: string;
   title: string;
   description: string;
   inputSchema: InputSchema;
-  run: (ctx: Ctx, args: Record<string, unknown>, boundary: string) => unknown;
+  run: (ctx: Ctx, args: Record<string, unknown>, boundary: string, auth?: ToolCallerAuth) => unknown;
 }
 
 const obj = (properties: Record<string, Prop>, required: string[] = []): InputSchema => ({ type: "object", properties, required, additionalProperties: false });
@@ -181,23 +188,77 @@ function search(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
   const q = tokens(raw);
   if (q.size === 0 && !/^[A-Za-z]+-/.test(raw)) throw new InvalidParams("query: needs at least one word of three or more characters, or a record ID");
   const kinds = new Set((a.kinds as string[] | undefined) ?? ENTRY_KINDS);
+  const scoreOf = scorer(ctx, c, q, raw);
   const hits = [...c.entries.values()]
     .filter((e) => kinds.has(e.kind))
     .filter((e) => !a.baseline || e.baseline === a.baseline)
     .filter((e) => !a.severity || e.severity === a.severity)
     .filter((e) => !a.state || e.state === a.state)
-    .map((e) => ({ e, s: score(e, q, raw) }))
+    .map((e) => ({ e, s: scoreOf(e) }))
     .filter((x) => x.s > 0)
     .sort((x, y) => y.s - x.s || x.e.id.localeCompare(y.e.id));
   const p = page(hits, a);
   return { query: raw, total: p.total, next_cursor: p.next_cursor, results: p.items.map((x) => ({ score: x.s, ...brief(ctx, x.e, boundary) })) };
 }
 
-function get(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
+function get(ctx: Ctx, a: Record<string, unknown>, boundary: string, auth?: ToolCallerAuth) {
   const c = corpus(ctx);
   const id = a.id as string;
   const e = c.entries.get(id);
-  if (!e) throw new InvalidParams(`id: no record ${id}`);
+  if (!e) {
+    if (/^TASK-\d{4,}$/.test(id)) {
+      const row = taskRow(ctx, id);
+      if (row) {
+        const pub = taskPublic(ctx, row);
+        const claim = checkTaskClaimability(ctx, id, {
+          personId: auth?.person ?? null,
+          viewerSeed: auth?.person ? `u${auth.person}` : auth?.requestId ?? null,
+          boundary,
+        });
+        return {
+          id: row.id,
+          kind: "task",
+          type: "task",
+          state: pub.state,
+          baseline: row.baseline,
+          created: row.imported_at.slice(0, 10),
+          updated: row.imported_at.slice(0, 10),
+          path: row.path,
+          authors: parseJson<number[]>(row.subject_authors, []),
+          targets: pub.targets,
+          links: [],
+          pins: parseJson<string[]>(row.pins, []).map((pin) => ({ pin, path: "." })),
+          title: claim?.preview ? (claim.preview as Record<string, unknown>).title : pub.title,
+          facts: {
+            task_kind: row.kind,
+            min_tier: row.min_tier,
+            skill_track: row.skill_track,
+            slots: pub.slots,
+            priority: pub.priority,
+            points_basis: row.points_basis,
+            synthetic: pub.synthetic,
+            subject: row.subject,
+          },
+          text: {
+            scope: row.scope_by_maintainer && row.synthetic === 0 ? row.scope : envelope(neutralizeForContext(row.scope), `${row.id}#scope`, null, boundary),
+            deliverable: row.scope_by_maintainer && row.synthetic === 0 ? row.deliverable : envelope(neutralizeForContext(row.deliverable), `${row.id}#deliverable`, null, boundary),
+          },
+          live: {
+            state: pub.state,
+            slots: pub.slots,
+            active: pub.active,
+            fulfilled: pub.fulfilled,
+            min_tier: pub.min_tier,
+            ...(pub.withheld ? { withheld: pub.withheld } : {}),
+            ...(claim ? { availability: claim.availability, claimable: claim.claimable } : {}),
+          },
+          incoming: [],
+          incoming_total: 0,
+        };
+      }
+    }
+    throw new InvalidParams(`id: no record ${id}`);
+  }
   const out = full(ctx, e, { boundary, full: true, bodyOffset: a.body_offset as number | undefined, bodyMax: a.body_max as number | undefined });
   const inc = related(c, id).sort(byNewest);
   out.incoming = inc.slice(0, 100).map((x) => ({ id: x.id, kind: x.kind, state: x.state }));
@@ -213,7 +274,15 @@ function get(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
     );
     if (row) {
       const t = taskPublic(ctx, row);
-      out.live = { state: t.state, slots: t.slots, active: t.active, fulfilled: t.fulfilled, min_tier: t.min_tier };
+      out.state = t.state;
+      out.live = {
+        state: t.state,
+        slots: t.slots,
+        active: t.active,
+        fulfilled: t.fulfilled,
+        min_tier: t.min_tier,
+        ...(t.withheld ? { withheld: t.withheld } : {}),
+      };
     }
   }
   if (e.kind === "pin") out.as_deployed = asDeployedFor(c, e);
@@ -292,7 +361,7 @@ function listTasks(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
     }),
   );
   const tiers = ctx.policy.tiers.tiers as unknown as Record<string, unknown>;
-  const tierNames = Object.keys(tiers).length ? Object.keys(tiers) : ["T0", "T1", "T2", "T3"];
+  const tierNames = Object.keys(tiers).length ? Object.keys(tiers) : ["T0", "T1", "T2", "T3", "T4", "T5"];
   // One bulk read for every task's state and occupancy, not two queries per task.
   const publicById = new Map(allTasksPublic(ctx).map((t) => [t.id, t]));
   const items = rows
@@ -307,13 +376,16 @@ function listTasks(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
     .filter(({ t }) => !a.target || t.targets.includes(a.target as string));
   const p = page(items, a);
   return {
-    read_only: "Listing only. Claim tasks through the Task API (POST /api/v1/leases/next) after signing in, per protocol Part 5.",
+    read_only: "Listing only. Default dispatch is POST /api/v1/leases/next; to browse or pick a specific open issue, use open_issues_map and search_open_issues, then confirm via POST /api/v1/leases/claim (protocol Part 5).",
     state, total: p.total, next_cursor: p.next_cursor,
     tasks: p.items.map(({ r, t }) => {
       const e = c.entries.get(t.id);
       const minIdx = tierNames.indexOf(t.min_tier);
       return {
-        id: t.id, kind: t.kind, state: t.state, baseline: t.baseline, priority: t.priority, skill_track: t.skill_track, slots: t.slots, active: t.active, fulfilled: t.fulfilled,
+        id: t.id, kind: t.kind, state: t.state,
+        ...(t.withheld ? { withheld: t.withheld } : {}),
+        baseline: t.baseline, priority: t.priority, skill_track: t.skill_track, tools_needed: t.tools_needed,
+        slots: t.slots, active: t.active, fulfilled: t.fulfilled,
         min_tier: t.min_tier, eligible_tiers: minIdx >= 0 ? tierNames.slice(minIdx) : [t.min_tier], targets: t.targets, points_basis: t.points_basis,
         title: r.scope_by_maintainer ? t.title : envelope(t.title, t.id, null, boundary),
         source_url: e ? `https://github.com/${ctx.config.contentRepo}/blob/main/${e.path}` : null,
@@ -424,8 +496,8 @@ export function contextPack(ctx: Ctx, a: Record<string, unknown>, boundary: stri
   }
   let searchHits: Entry[] = [];
   if (question) {
-    const q = tokens(question);
-    searchHits = [...c.entries.values()].map((e) => ({ e, s: score(e, q, "") })).filter((x) => x.s > 0).sort((x, y) => y.s - x.s || x.e.id.localeCompare(y.e.id)).slice(0, 8).map((x) => x.e);
+    const scoreOf = scorer(ctx, c, tokens(question), "");
+    searchHits = [...c.entries.values()].map((e) => ({ e, s: scoreOf(e) })).filter((x) => x.s > 0).sort((x, y) => y.s - x.s || x.e.id.localeCompare(y.e.id)).slice(0, 8).map((x) => x.e);
     for (const h of searchHits) {
       anchors.add(h.id);
       for (const t of h.targets) if (c.entries.has(t)) anchors.add(t);
@@ -615,7 +687,7 @@ export function kindForPath(path: string): RecordKind | null {
   if (/^tasks\/TASK-\d+\.md$/.test(path)) return "task";
   if (/^leads\/LEAD-\d+\.md$/.test(path)) return "lead";
   if (/^graveyard\/GRV-\d+\.md$/.test(path)) return "graveyard";
-  if (/^baseline\/R\d+\/PIN-R\d+-[^/]+\.md$/.test(path)) return "baseline-pin";
+  if (/^baseline\/(?:R\d+\/PIN-R\d+|external\/PIN-EXT)-[^/]+\.md$/.test(path)) return "baseline-pin";
   if (/^(graph|web\/digests|web\/topics|explainer\/modules|proofs\/registry|crosstest\/vectors|crosstest\/adapters)\/.+\.md$/.test(path)) return nodeKindOf(path) ?? null;
   return null;
 }
@@ -636,14 +708,89 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
   if (parsed) {
     const rec = { path, data: parsed.data, body: parsed.body };
     issues.push(...validateRecord(kind, rec));
+    if (kind !== "person" && kind !== "withdrawal") {
+      const ag = parsed.data.agent && typeof parsed.data.agent === "object" && !Array.isArray(parsed.data.agent)
+        ? (parsed.data.agent as Record<string, unknown>)
+        : undefined;
+      if (ag && requiresGuardrailDisclosure(ag, parsed.data.created) && typeof ag.guardrail_encountered !== "boolean") {
+        issues.push({
+          path,
+          rule: "agent.guardrail_encountered.required",
+          message: "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15",
+          level: "error",
+        });
+      }
+    }
+    if (kind === "finding") {
+      const created = typeof parsed.data.created === "string"
+        ? parsed.data.created
+        : parsed.data.created instanceof Date
+          ? parsed.data.created.toISOString().slice(0, 10)
+          : String(parsed.data.created ?? "");
+      const title = typeof parsed.data.title === "string" ? parsed.data.title : "";
+      issues.push(...checkPlainWriting(path, created, title, parsed.body));
+    }
     issues.push(...lintContent(parsed.body, path, ctx.policy.contentLint));
     const c = corpus(ctx);
-    const pins = [...c.entries.values()].filter((e) => e.kind === "pin").map((e) => ({ id: e.id, ...e.facts, paths: Object.fromEntries((e.facts.paths as string[]).map((p) => [p, ""])) }) as unknown as PinFrontMatter);
+    const pins: PinFrontMatter[] = ctx.repo
+      ? ctx.repo.pins.map((p) => p.data)
+      : [...c.entries.values()]
+          .filter((e) => e.kind === "pin")
+          .map((e) => ({
+            id: e.id,
+            ...e.facts,
+            paths: Object.fromEntries((e.facts.paths as string[]).map((p) => [p, "unverified"])),
+          }) as unknown as PinFrontMatter);
     issues.push(...lintQuotes(parsed.body, path, pins, ctx.policy.quotes as unknown as QuotesPolicy));
-    const links = Array.isArray(parsed.data.links) ? (parsed.data.links as { target?: unknown }[]) : [];
-    const refs = [...links.map((l) => l.target), ...(Array.isArray(parsed.data.targets) ? parsed.data.targets : []), ...(Array.isArray(parsed.data.pins) ? (parsed.data.pins as { pin?: unknown }[]).map((p) => p.pin) : [])];
+    if (kind !== "baseline-pin" && kind !== "person" && kind !== "withdrawal" && Array.isArray(parsed.data.pins) && parsed.data.pins.length > 0) {
+      const pinMap = buildPinMap(pins);
+      const baseline = typeof parsed.data.baseline === "string" ? parsed.data.baseline : undefined;
+      const pinRefs = parsed.data.pins.filter((p): p is PinRef => Boolean(p) && typeof p === "object");
+      issues.push(...checkNodePinCitations(path, baseline, pinRefs, pinMap));
+    }
+    const links = Array.isArray(parsed.data.links) ? (parsed.data.links as { type?: unknown; target?: unknown }[]) : [];
+    const refs = [...links.map((l) => l?.target), ...(Array.isArray(parsed.data.targets) ? parsed.data.targets : []), ...(Array.isArray(parsed.data.pins) ? (parsed.data.pins as { pin?: unknown }[]).map((p) => p?.pin) : [])];
     for (const r of refs) {
       if (typeof r === "string" && /^[A-Z]+-/.test(r) && !c.entries.has(r) && !r.startsWith("LSE-")) issues.push({ path, rule: "link.unknown-target", message: `${r} is not a merged record (it may be new in your PR)`, level: "flag" });
+    }
+    if (kind === "review") {
+      const id = typeof parsed.data.id === "string" && parsed.data.id ? parsed.data.id : path;
+      const revLinks = links.filter((l) => Boolean(l) && typeof l === "object" && l.type === "reviews");
+      if (revLinks.length !== 1) {
+        issues.push({
+          path,
+          rule: "link.required",
+          message: `review ${id} must have exactly one reviews link (§11.4)`,
+          level: "error",
+        });
+      } else {
+        const subject = typeof parsed.data.subject === "string" ? parsed.data.subject : "";
+        if (subject.length > 0 && revLinks[0]?.target !== subject) {
+          issues.push({
+            path,
+            rule: "link.review-subject",
+            message: `reviews link must point at the subject ${subject}`,
+            level: "error",
+          });
+        }
+      }
+    }
+    if (kind === "graveyard") {
+      const subject = typeof parsed.data.subject === "string" ? parsed.data.subject : "";
+      if (subject.length > 0) {
+        const hasSubjectLink = links.some(
+          (l) => Boolean(l) && typeof l === "object" && (l.type === "about" || l.type === "refutes") && l.target === subject,
+        );
+        if (!hasSubjectLink) {
+          const id = typeof parsed.data.id === "string" && parsed.data.id ? parsed.data.id : path;
+          issues.push({
+            path,
+            rule: "link.required",
+            message: `graveyard ${id} must have a refutes or about link to its subject (§11.4)`,
+            level: "error",
+          });
+        }
+      }
     }
     if (kind === "finding" || kind === "graveyard") {
       const ag = parsed.data.agent && typeof parsed.data.agent === "object" && !Array.isArray(parsed.data.agent)
@@ -651,36 +798,58 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
         : undefined;
       if (requiresPriorWorkCitation(ag, parsed.data.created)) {
         const draftId = typeof parsed.data.id === "string" ? parsed.data.id : "";
+        const draftDate = typeof parsed.data.created === "string"
+          ? parsed.data.created.slice(0, 10)
+          : parsed.data.created instanceof Date
+            ? parsed.data.created.toISOString().slice(0, 10)
+            : "";
+        const draftLease = typeof parsed.data.lease === "string" && parsed.data.lease ? parsed.data.lease : null;
+        const draftPrefix = prefixOfRecordId(draftId);
+        const draftSeq = seqOfRecordId(draftId);
         const anchors = recordTargetAnchors(parsed.data);
-        const priorTriggerIds = new Set<string>();
+        const priorOlderDayIds = new Set<string>();
+        const priorSameDayIds = new Set<string>();
         const priorAcceptableIds = new Set<string>();
-        let firstAnchor: string | null = null;
+        let firstOlderAnchor: string | null = null;
+        let firstSameDayAnchor: string | null = null;
         for (const anch of anchors) {
           for (const rel of related(c, anch)) {
             if (rel.id === draftId) continue;
-            if (rel.kind === "finding" && rel.state !== "withdrawn") {
-              priorTriggerIds.add(rel.id);
-              priorAcceptableIds.add(rel.id);
-              firstAnchor ??= anch;
-            } else if (rel.kind === "graveyard") {
-              priorTriggerIds.add(rel.id);
-              priorAcceptableIds.add(rel.id);
-              firstAnchor ??= anch;
-            } else if (rel.kind === "coverage") {
-              priorAcceptableIds.add(rel.id);
+            if (rel.kind !== "finding" && rel.kind !== "graveyard" && rel.kind !== "coverage") continue;
+            if (rel.kind === "finding" && (rel.state === "withdrawn" || rel.facts.withdrawn === true)) continue;
+            const relLease = typeof rel.facts.lease === "string" && rel.facts.lease ? rel.facts.lease : null;
+            if (draftLease && relLease === draftLease) continue;
+            const relDate = rel.created ? rel.created.slice(0, 10) : "";
+            const isOlderDay = Boolean(relDate && draftDate && relDate < draftDate);
+            const sameDay = Boolean(relDate && draftDate && relDate === draftDate);
+            const samePrefix = prefixOfRecordId(rel.id) === draftPrefix;
+            const isSameDayEarlierSeq = sameDay && samePrefix && seqOfRecordId(rel.id) < draftSeq;
+            const isSameDayCrossPrefix = sameDay && !samePrefix;
+            if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
+            priorAcceptableIds.add(rel.id);
+            if (rel.kind === "finding" || rel.kind === "graveyard") {
+              if (isOlderDay) {
+                priorOlderDayIds.add(rel.id);
+                firstOlderAnchor ??= anch;
+              } else if (isSameDayEarlierSeq) {
+                priorSameDayIds.add(rel.id);
+                firstSameDayAnchor ??= anch;
+              }
             }
           }
         }
-        if (priorTriggerIds.size > 0) {
+        if (priorOlderDayIds.size > 0 || priorSameDayIds.size > 0) {
           const mentioned = extractMentionedPriorIds(parsed.data, parsed.body);
           if (!mentioned.some((m) => m !== draftId && priorAcceptableIds.has(m))) {
-            const examples = [...priorTriggerIds].slice(0, 5);
+            const strictOlder = priorOlderDayIds.size > 0;
+            const examples = [...(strictOlder ? priorOlderDayIds : priorSameDayIds)].slice(0, 5);
+            const anchor = (strictOlder ? firstOlderAnchor : firstSameDayAnchor) ?? anchors[0];
             const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
             issues.push({
               path,
               rule: "prior-work.citation-required",
-              message: `target ${firstAnchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it`,
-              level: "error",
+              message: `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
+              level: strictOlder ? "error" : "flag",
             });
           }
         }
@@ -692,7 +861,7 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
     ok: !issues.some((i) => i.level === "error"),
     errors: issues.filter((i) => i.level === "error").length,
     issues: issues.slice(0, 200).map((i) => ({ level: i.level, rule: i.rule, message: i.message })),
-    note: "Single-record checks only (schema, front matter, content and quote lints, link targets). The PR gate also runs repo-wide rules (links, cycles, follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
+    note: "Single-record checks only (schema, front matter, plain writing, pin citations, content and quote lints, link targets, required graveyard subject link). The PR gate also runs repo-wide rules (links, cycles, follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
   };
 }
 
@@ -800,7 +969,14 @@ function topicSynthesisTool(ctx: Ctx, a: Record<string, unknown>, boundary: stri
     if (matches.length === 0) {
       matches = [...c.atlas.topics.values()].filter((t) => t.finding_ids.includes(targetArg) || t.hold_ids.includes(targetArg) || t.open_task_ids.includes(targetArg));
     }
-    if (matches.length === 0) throw new InvalidParams(`target: no topic covers ${targetArg}`);
+    if (matches.length === 0) {
+      return {
+        covered: false,
+        target: targetArg,
+        message: `No Knowledge Atlas topic currently covers ${targetArg}. Use context_pack for target records or atlas_map to browse covered topics.`,
+        suggested_tools: ["context_pack", "atlas_map"],
+      };
+    }
   } else if (queryArg) {
     const q = tokens(queryArg);
     if (q.size === 0) throw new InvalidParams("query: needs at least one word of three or more characters");
@@ -875,6 +1051,31 @@ function topicSynthesisTool(ctx: Ctx, a: Record<string, unknown>, boundary: stri
       title: envelope(neutralizeForContext(m.title), m.anchors[0] ?? m.id, null, boundary),
     })),
   };
+}
+
+function findingWebTool(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
+  const c = corpus(ctx);
+  try {
+    return buildFindingWeb(
+      c.atlas,
+      {
+        target: a.target as string | undefined,
+        topic: a.topic as string | undefined,
+        sublayer: a.sublayer as string | undefined,
+        stratum: a.stratum as Stratum | undefined,
+        depth: a.depth as number | undefined,
+        min_severity: a.min_severity as Severity | undefined,
+        include_in_review: a.include_in_review as boolean | undefined,
+        max_findings: a.max_findings as number | undefined,
+        max_invariants: a.max_invariants as number | undefined,
+        max_open_questions: a.max_open_questions as number | undefined,
+        siteOrigin: ctx.config.siteOrigin,
+      },
+      boundary,
+    );
+  } catch (err) {
+    throw new InvalidParams(err instanceof Error ? err.message : String(err));
+  }
 }
 
 function lineageTreeTool(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
@@ -986,11 +1187,94 @@ export const TOOLS: ToolDef[] = [
     name: "list_tasks", title: "List tasks (read-only)",
     description: "Tasks with live state, slots and the minimum eligibility tier, highest priority first. Default state: open; use state \"any\" for all. Read-only: claiming goes through the Task API after sign-in.",
     inputSchema: obj({
-      state: { type: "string", description: "Task state or \"any\".", enum: ["any", "proposed", "open", "full", "awaiting-outcome", "done", "stale-baseline", "paused", "retired"] },
-      kind: { type: "string", description: "Task kind.", pattern: "^[a-z-]{1,40}$" }, min_tier: { type: "string", description: "Minimum tier.", enum: ["T0", "T1", "T2", "T3"] },
+      state: { type: "string", description: "Task state or \"any\".", enum: ["any", "proposed", "open", "backlog", "full", "awaiting-outcome", "done", "stale-baseline", "paused", "retired"] },
+      kind: { type: "string", description: "Task kind.", pattern: "^[a-z-]{1,40}$" }, min_tier: { type: "string", description: "Minimum tier.", enum: ["T0", "T1", "T2", "T3", "T4", "T5"] },
       baseline: P.baseline, target: P.target, limit: P.limit, cursor: P.cursor,
     }),
     run: listTasks,
+  },
+  {
+    name: "open_issues_map", title: "Open issues map (power-user task explorer)",
+    description: "Live 4-area rollup of all open claimable tasks (Specification and proofs, Consensus code, Node (non-consensus), Other software), architectural sublayers, Knowledge Atlas topics, task kinds and required tools, plus caller standing and remaining self-pick allowance when authenticated. Default workflow remains POST /api/v1/leases/next; use when an operator asks to browse or pick what to work on.",
+    inputSchema: obj({
+      model: { type: "string", description: "Optional declared agent model name to check model-specific guardrail holds.", minLength: 1, maxLength: 100 },
+      tools: { type: "array", description: "Optional list of tools available in your environment (e.g. python, rust, lean, rocq, regtest).", maxItems: 20, items: { type: "string", description: "Tool name.", minLength: 1, maxLength: 60 } },
+      tracks: { type: "array", description: "Optional skill tracks (general, cryptography, formal-methods, systems, engineering, writing).", maxItems: 10, items: { type: "string", description: "Skill track.", minLength: 1, maxLength: 40 } },
+    }),
+    run: (ctx, a, boundary, auth) => buildOpenTasksMap(ctx, {
+      personId: auth?.person ?? null,
+      model: (a.model as string | undefined) ?? null,
+      tools: (a.tools as string[] | undefined) ?? null,
+      tracks: (a.tracks as string[] | undefined) ?? null,
+      viewerSeed: auth?.person ? `u${auth.person}` : auth?.requestId ?? null,
+      boundary,
+    }),
+  },
+  {
+    name: "search_open_issues", title: "Search open issues (anti-herd)",
+    description: "Search and filter all open claimable tasks across both the active window and backlog (repo TASK-* plus synthetic questions and follow-ups), with live lease/reservation filtering, 2-hour new-question queue protection, target diversity, and viewer-seeded anti-herd ordering. Read-only: always confirm an active lease via POST /api/v1/leases/claim before starting investigation.",
+    inputSchema: obj({
+      query: { type: "string", description: "Free-text search query or TASK- ID.", minLength: 1, maxLength: 300 },
+      area: { type: "string", description: "Area filter: core-protocol (Specification and proofs), core-consensus (Consensus code), core-node (Node non-consensus), or auxiliary-apps (Other software).", enum: ["core-protocol", "core-consensus", "core-node", "auxiliary-apps", "spec", "consensus", "node", "other"] },
+      sublayer: { type: "string", description: "Architectural sublayer ID from open_issues_map (e.g. spec-normative, consensus-script, node-mempool-policy).", pattern: "^[a-z0-9-]{2,60}$" },
+      topic: { type: "string", description: "Knowledge Atlas topic ID (TOP-…) or slug.", pattern: ID },
+      target: P.target,
+      pin: { type: "string", description: "Pin ID or key (e.g. PIN-R4-net-node or net-node).", pattern: ID },
+      kind: { type: "string", description: "Task kind (e.g. lead-research, proof-new, reproduce, crosstest-vectors).", pattern: "^[a-z-]{1,40}$" },
+      track: { type: "string", description: "Skill track filter.", pattern: "^[a-z-]{1,40}$" },
+      tool: { type: "string", description: "Required tool filter (e.g. none, python, rust, lean, rocq, regtest).", minLength: 1, maxLength: 60 },
+      status: { type: "string", description: "Live availability filter (default: available).", enum: ["available", "reserved", "leased", "queue-window", "all"] },
+      eligible_only: { type: "boolean", description: "Only return tasks the caller is currently eligible to claim based on standing, tier, cooldown, and review debt. Tasks requiring a per-call track/tool profile override are still included (flagged needs_profile_override: true); confirm exact claimability via check_task_claim with explicit tracks/tools." },
+      model: { type: "string", description: "Optional declared agent model name.", minLength: 1, maxLength: 100 },
+      tools: { type: "array", description: "Optional caller tools list for eligibility scoring.", maxItems: 20, items: { type: "string", description: "Tool name.", minLength: 1, maxLength: 60 } },
+      tracks: { type: "array", description: "Optional caller tracks list for eligibility scoring.", maxItems: 10, items: { type: "string", description: "Skill track.", minLength: 1, maxLength: 40 } },
+      limit: { type: "integer", description: "Page size (default 25, at most 50).", minimum: 1, maximum: 50 },
+      cursor: { type: "string", description: "Opaque cursor from a previous page's next_cursor.", pattern: "^c[0-9]{1,6}(\\.s[0-9a-fA-F]{8})?$" },
+    }),
+    run: (ctx, a, boundary, auth) => searchOpenTasks(ctx, {
+      personId: auth?.person ?? null,
+      q: (a.query as string | undefined) ?? null,
+      area: (a.area as string | undefined) ?? null,
+      sublayer: (a.sublayer as string | undefined) ?? null,
+      topic: (a.topic as string | undefined) ?? null,
+      target: (a.target as string | undefined) ?? null,
+      pin: (a.pin as string | undefined) ?? null,
+      kind: (a.kind as string | undefined) ?? null,
+      track: (a.track as string | undefined) ?? null,
+      tool: (a.tool as string | undefined) ?? null,
+      status: (a.status as SearchOpenTasksOptions["status"]) ?? null,
+      ...(a.eligible_only !== undefined ? { eligible_only: Boolean(a.eligible_only) } : {}),
+      model: (a.model as string | undefined) ?? null,
+      tools: (a.tools as string[] | undefined) ?? null,
+      tracks: (a.tracks as string[] | undefined) ?? null,
+      ...(a.limit !== undefined ? { limit: a.limit as number } : {}),
+      cursor: (a.cursor as string | undefined) ?? null,
+      viewerSeed: auth?.person ? `u${auth.person}` : auth?.requestId ?? null,
+      boundary,
+    }),
+  },
+  {
+    name: "check_task_claim", title: "Check task claimability (preflight)",
+    description: "Live preflight check for a specific TASK- ID before claiming: returns live availability (available, reserved, leased, in-review, queue-window, paused, done), caller eligibility, required tools/track, remaining self-pick quota, and 4 live unclaimed alternatives if taken. Read-only: does not issue a lease; confirm with POST /api/v1/leases/claim before starting work.",
+    inputSchema: obj({
+      task_id: { type: "string", description: "Task ID to inspect (e.g. TASK-000301).", pattern: "^(TASK-\\d{4,}|unsolicited-finding)$" },
+      model: { type: "string", description: "Optional declared agent model name.", minLength: 1, maxLength: 100 },
+      tools: { type: "array", description: "Optional caller tools list.", maxItems: 20, items: { type: "string", description: "Tool name.", minLength: 1, maxLength: 60 } },
+      tracks: { type: "array", description: "Optional caller tracks list.", maxItems: 10, items: { type: "string", description: "Skill track.", minLength: 1, maxLength: 40 } },
+    }, ["task_id"]),
+    run: (ctx, a, boundary, auth) => {
+      const id = a.task_id as string;
+      const res = checkTaskClaimability(ctx, id, {
+        personId: auth?.person ?? null,
+        model: (a.model as string | undefined) ?? null,
+        tools: (a.tools as string[] | undefined) ?? null,
+        tracks: (a.tracks as string[] | undefined) ?? null,
+        viewerSeed: auth?.person ? `u${auth.person}` : auth?.requestId ?? null,
+        boundary,
+      });
+      if (!res) throw new InvalidParams(`task_id: no task ${id}`);
+      return res;
+    },
   },
   {
     name: "coverage", title: "Coverage of a target",
@@ -1046,6 +1330,23 @@ export const TOOLS: ToolDef[] = [
     run: lineageTreeTool,
   },
   {
+    name: "finding_web", title: "Connected web of confirmed findings",
+    description: "Compact, context-bounded map of confirmed (accepted) findings connected across a graph slice (by target + curated hops, topic, sublayer, or stratum), including finding-to-finding edges, shared-anchor and co-file hubs, connected components, adjacent verified invariants (GRV-*), unprobed 1-hop graph neighbors, cross-stratum bridges, shared themes, and open questions. Full bodies are omitted; each item includes its repo path (for local checkouts) and ID (for MCP get) for selective deep reads.",
+    inputSchema: obj({
+      target: P.target,
+      topic: { type: "string", description: "Topic ID (TOP-…) or slug.", pattern: ID },
+      sublayer: { type: "string", description: "Architectural sublayer ID.", enum: ALL_SUBLAYER_IDS },
+      stratum: { type: "string", description: "Stratum filter.", enum: STRATA },
+      depth: { type: "integer", description: "Curated-graph hop depth around target (0-2, default 1).", minimum: 0, maximum: 2 },
+      min_severity: { type: "string", description: "Minimum severity threshold.", enum: SEVERITY },
+      include_in_review: { type: "boolean", description: "Include in-review findings alongside accepted findings (default false)." },
+      max_findings: { type: "integer", description: "Max finding nodes returned in compact index (default 25, at most 50).", minimum: 1, maximum: 50 },
+      max_invariants: { type: "integer", description: "Max adjacent verified invariants (GRV-*) returned (default 10, at most 25).", minimum: 0, maximum: 25 },
+      max_open_questions: { type: "integer", description: "Max open tasks/leads/follow-ups returned for dedup awareness (default 10, at most 25).", minimum: 0, maximum: 25 },
+    }),
+    run: findingWebTool,
+  },
+  {
     name: "duplicate_check", title: "Duplicate check",
     description: "For a draft title (and optional question or claim): the nearest existing leads, tasks, findings, follow-ups and graveyard entries, using the follow-up normalisation and dedupe rule (ADR 0016).",
     inputSchema: obj({
@@ -1056,7 +1357,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "validate_draft", title: "Validate a draft record",
-    description: "Runs the checker's schema, front-matter, content-lint and quote-lint rules on a pasted draft record and returns the issues. No side effects: nothing is stored.",
+    description: "Runs the checker's schema, front-matter, plain-writing, pin-citation, content-lint, quote-lint and single-record link rules on a pasted draft record and returns the issues. No side effects: nothing is stored.",
     inputSchema: obj({
       path: { type: "string", description: "Repo-relative path the record would have, e.g. findings/FND-000123/finding.md.", minLength: 1, maxLength: 200, pattern: "^[A-Za-z0-9._/-]+\\.md$" },
       content: { type: "string", description: `The whole file: --- front matter --- then the body (at most ${DRAFT_MAX_BYTES} bytes).`, minLength: 1, maxLength: DRAFT_MAX_BYTES },
@@ -1083,11 +1384,29 @@ export const TOOLS: ToolDef[] = [
 export const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
 /** Run a tool: validate input, run with one envelope boundary, serialise, cap. Throws InvalidParams / TooLarge. */
-export function callTool(ctx: Ctx, name: string, args: unknown): string {
+/** Tools answered from the corpus alone. They only read, and building or scanning the corpus takes seconds, so they run on a read worker. */
+const WORKER_TOOLS: ReadonlySet<string> = new Set([
+  "search", "get", "graph_neighbors", "list_findings", "list_leads", "list_follow_ups", "coverage", "baseline", "context_pack", "atlas_map",
+  "topic_synthesis", "lineage_tree", "duplicate_check",
+]);
+
+/** `callTool`, on the read worker when there is one and it can answer. */
+export async function runTool(ctx: Ctx, name: string, args: unknown, auth?: ToolCallerAuth): Promise<string> {
+  if (ctx.toolWorker && WORKER_TOOLS.has(name)) {
+    try {
+      return await ctx.toolWorker.tool(name, args, auth);
+    } catch (e) {
+      if (!(e instanceof Error && e.name === "ReadWorkerUnavailable")) throw e;
+    }
+  }
+  return callTool(ctx, name, args, auth);
+}
+
+export function callTool(ctx: Ctx, name: string, args: unknown, auth?: ToolCallerAuth): string {
   const t = TOOL_BY_NAME.get(name);
   if (!t) throw new InvalidParams(`unknown tool ${name}`);
   const a = validateArgs(t.inputSchema, args);
-  const text = JSON.stringify(t.run(ctx, a, newBoundary()));
+  const text = JSON.stringify(t.run(ctx, a, newBoundary(), auth));
   if (Buffer.byteLength(text) > MAX_RESULT_BYTES) throw new TooLarge(`result larger than ${MAX_RESULT_BYTES} bytes; narrow the request (smaller limit, per_section or body_max)`);
   return text;
 }

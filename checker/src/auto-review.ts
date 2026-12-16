@@ -19,6 +19,8 @@ export const AUTO_REVIEW_VERDICTS = ["valid", "invalid", "duplicate", "needs-inf
 export type AutoReviewVerdict = (typeof AUTO_REVIEW_VERDICTS)[number];
 export const CITATION_CHECKS = ["supports", "contradicts", "not-found"] as const;
 export type CitationCheck = (typeof CITATION_CHECKS)[number];
+/** How conservative a citation judgement is: when one file is judged twice, the higher rank wins. */
+const CHECK_RANK: Record<CitationCheck, number> = { supports: 0, "not-found": 1, contradicts: 2 };
 const SEVERITIES: Severity[] = ["informational", "low", "medium", "high", "critical"];
 export const REASONING_MAX_WORDS = 300;
 
@@ -139,17 +141,34 @@ export function parseAutoReviewOutput(text: string, kind: AutoReviewKind, citati
   if (kind === "object") severity = null;
   if (typeof o.confidence !== "number" || !Number.isFinite(o.confidence) || o.confidence < 0 || o.confidence > 1) return { ok: false, error: "confidence" };
   if (!Array.isArray(o.citations)) return { ok: false, error: "citations" };
-  const known = new Set(citations.map((c) => `${c.pin}\u0000${c.path}`));
-  const seenCit = new Set<string>();
+  // A record may cite one file at several line ranges, so the input can hold the same pin and path more than once.
+  // The output may list a pin and path at most as often as the input does (matching on line ranges would reject a
+  // model that writes "765-787" as "L765-L787").
+  const citationAllowance = new Map<string, number>();
+  for (const c of citations) {
+    const citKey = `${c.pin}\u0000${c.path}`;
+    citationAllowance.set(citKey, (citationAllowance.get(citKey) ?? 0) + 1);
+  }
   const cits: AutoReviewCitation[] = [];
   for (const c of o.citations as unknown[]) {
     if (typeof c !== "object" || c === null) return { ok: false, error: "citation" };
     const r = c as Record<string, unknown>;
     if (typeof r.pin !== "string" || typeof r.path !== "string" || !CITATION_CHECKS.includes(r.check as CitationCheck)) return { ok: false, error: "citation fields" };
     const citKey = `${r.pin}\u0000${r.path}`;
-    if (!known.has(citKey)) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
-    if (seenCit.has(citKey)) return { ok: false, error: `duplicate citation ${r.pin} ${r.path}` };
-    seenCit.add(citKey);
+    const allowance = citationAllowance.get(citKey);
+    // A citation that was not in the input was never fetched, so it cannot be checked: drop it. Rejecting the whole
+    // output for it left findings with no designation at all (production 2026-12-13..15: findings with `pins: []`
+    // or more than 20 pins, where models cite files named in the record's text; panel "no votes").
+    if (allowance === undefined) continue;
+    if (allowance === 0) {
+      // Models often judge one file twice. Rejecting the whole output for that left hundreds of findings with no
+      // designation at all (production 2026-12-13..15: "duplicate citation", panel "no votes"). Fold the extra
+      // judgement into the earlier one instead, keeping the more conservative check so a "contradicts" is never lost.
+      const prev = [...cits].reverse().find((x) => x.pin === r.pin && x.path === r.path)!;
+      if (CHECK_RANK[r.check as CitationCheck] > CHECK_RANK[prev.check]) prev.check = r.check as CitationCheck;
+      continue;
+    }
+    citationAllowance.set(citKey, allowance - 1);
     cits.push({ pin: r.pin, path: r.path, ...(typeof r.lines === "string" ? { lines: r.lines } : {}), check: r.check as CitationCheck, ...(typeof r.note === "string" ? { note: r.note.slice(0, 500) } : {}) });
   }
   // Every cited excerpt must be judged.
@@ -183,7 +202,7 @@ Method:
 
 Output: ONLY one JSON object, no prose, no code fence, exactly these keys:
 {"verdict":"valid|invalid|duplicate|needs-info|out-of-scope","severity":"informational|low|medium|high|critical"|null,"confidence":0..1,"citations":[{"pin":"...","path":"...","lines":"a-b","check":"supports|contradicts|not-found","note":"..."}],"duplicate_of":"FND-nnnnnn"|null,"reasoning":"at most 300 words","proof_related":true|false}
-Every citation listed in the input must appear once in "citations". severity is null for graph objects and for non-valid findings. Peer reviews use spellings such as "valid-narrower" or "duplicate-of"; NEVER use those in "verdict" — use "valid" (with the narrowed severity) or "duplicate" (with duplicate_of set).`;
+Every citation listed in the input must appear once in "citations"; list no others (files the record mentions but the input does not list are not citations). With no citations listed in the input, "citations" is []. severity is null for graph objects and for non-valid findings. Peer reviews use spellings such as "valid-narrower" or "duplicate-of"; NEVER use those in "verdict" — use "valid" (with the narrowed severity) or "duplicate" (with duplicate_of set).`;
 
 /** The user message. Record and neighbours stay inside their envelopes; excerpts are wrapped too (upstream text is data). */
 export function buildAutoReviewPrompt(job: AutoReviewJob, excerpts: CitationExcerpt[]): string {
@@ -305,7 +324,10 @@ export function mergePanelVotes(votes: AutoReviewVote[], minAgree: number): Pane
   });
 
   const lead = majority.find((v) => v.output.severity === severity) ?? majority[0]!;
-  const suffix = n > 1 ? ` [Panel ${c}/${n}: ${tally()}]` : "";
+  // Only the lead's reasoning is kept, and cut to length. A member's admission that it could not verify execution
+  // decides whether a deliverable needs confirmation (`designationEffect`), so it is carried over whoever made it.
+  const caveat = votes.some((v) => hasUnverifiedExecutionCaveat(v.output.reasoning)) ? ` ${PANEL_UNVERIFIED_EXECUTION_NOTE}` : "";
+  const suffix = `${caveat}${n > 1 ? ` [Panel ${c}/${n}: ${tally()}]` : ""}`;
   const room = Math.max(1, REASONING_MAX_WORDS - words(suffix));
   const leadWords = lead.output.reasoning.trim().split(/\s+/);
   const body = leadWords.length > room ? `${leadWords.slice(0, room - 1).join(" ")} …` : leadWords.join(" ");
@@ -324,6 +346,9 @@ export const DELIVERABLE_CONFIRM_MIN_CONFIDENCE = 0.75;
 
 const UNVERIFIED_EXECUTION_RE =
   /\b(could not (be )?verif|cannot (be )?verif|can't (be )?verif|unable to (verif|execut|run)|not independently (verif|execut)|without (running|executing|verifying) (the )?(harness|vectors|adapter|tests?)|harness( output)? (could|can) ?not be|(test )?vectors (could|can) ?not be)\b/i;
+
+/** Added to a merged panel reasoning when a member's own reasoning carried the caveat (it matches the pattern above). */
+export const PANEL_UNVERIFIED_EXECUTION_NOTE = "[For a panel member the harness output could not be verified.]";
 
 /** Whether auto-review reasoning explicitly admits that vectors, adapters, or harness execution could not be verified. */
 export function hasUnverifiedExecutionCaveat(reasoning: string | null | undefined): boolean {

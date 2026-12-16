@@ -10,8 +10,8 @@ import Ref from "../../components/Ref.astro";
 import Time from "../../components/Time.astro";
 import SnapshotNote from "../../components/SnapshotNote.astro";
 import WrapId from "../../components/WrapId.astro";
-import { findings, graveyard, repo, snapshot } from "../../lib/data.ts";
-import { plural } from "../../lib/format.ts";
+import { findings, graveyard, repo, snapshot, taskById } from "../../lib/data.ts";
+import { num, plural } from "../../lib/format.ts";
 import { facetCounts, newest } from "../../lib/work.ts";
 
 // Same order as the graveyard section of /findings/: newest first, and within a day the highest number first.
@@ -21,7 +21,7 @@ const byReason = facetCounts(GRAVEYARD_REASONS, entries, (e, r) => e.reason_code
 const submittedCount = entries.filter((e) => !e.derived).length;
 const derivedCount = entries.length - submittedCount;
 // Per-target counts: releases without a submission (from leases) and refuted findings (from derived state).
-const targetsOfTask = (task: string) => repo.tasks.find((t) => t.data.id === task)?.data.targets ?? (task.startsWith("FND-") ? [task] : []);
+const targetsOfTask = (task: string) => taskById.get(task)?.targets ?? (task.startsWith("FND-") ? [task] : []);
 const perTarget = new Map<string, { releases: number; refutations: number }>();
 const bump = (t: string, k: "releases" | "refutations") => {
   const v = perTarget.get(t) ?? { releases: 0, refutations: 0 };
@@ -30,7 +30,8 @@ const bump = (t: string, k: "releases" | "refutations") => {
 };
 for (const l of snapshot.leases) if ((l.state === "released" && l.release_reason !== "submitted") || l.state === "expired") for (const t of targetsOfTask(l.task)) bump(t, "releases");
 for (const f of findings) if (f.state === "refuted") for (const t of f.targets) bump(t, "refutations");
-const hasGrvPage = (id: string) => repo.graveyard.some((g) => g.data.id === id);
+const grvFileIds = new Set<string>(repo.graveyard.map((g) => g.data.id));
+const hasGrvPage = (id: string) => grvFileIds.has(id);
 ---
 <Base title="Graveyard" description="What did not work in the open SHRINCS security review, kept on the record: refuted and withdrawn findings, null results and failed refutations."
   scripts={["/js/multi-filter.js"]}
@@ -44,8 +45,8 @@ const hasGrvPage = (id: string) => repo.graveyard.some((g) => g.data.id === id);
 
   <dl class="filters filter-rows" data-graveyard-summary>
     <div><dt>Entries</dt><dd data-graveyard-count><strong>{entries.length}</strong>: derived entries plus merged <code>GRV-</code> files, newest first</dd></div>
-    <div><dt>By kind</dt><dd>{byKind.length === 0 ? <span class="muted">none yet</span> : <ul class="tally">{byKind.map((c) => <li>{c.value}<span class="filter-n"> {c.n}</span></li>)}</ul>}</dd></div>
-    <div><dt>By reason code</dt><dd>{byReason.length === 0 ? <span class="muted">none yet</span> : <ul class="tally">{byReason.map((c) => <li>{c.value}<span class="filter-n"> {c.n}</span></li>)}</ul>}</dd></div>
+    <div><dt>By kind</dt><dd>{byKind.length === 0 ? <span class="muted">none yet</span> : <ul class="tally">{byKind.map((c) => <li>{c.value}<span class="filter-n"> {num(c.n)}</span></li>)}</ul>}</dd></div>
+    <div><dt>By reason code</dt><dd>{byReason.length === 0 ? <span class="muted">none yet</span> : <ul class="tally">{byReason.map((c) => <li>{c.value}<span class="filter-n"> {num(c.n)}</span></li>)}</ul>}</dd></div>
   </dl>
 
   <section aria-labelledby="all-h">

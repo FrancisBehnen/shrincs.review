@@ -16,7 +16,9 @@ import {
   sessionByAccess,
 } from "../src/auth.ts";
 import { BUG_LIMITS, fileBug, previewBug, type IssueFiler } from "../src/bugreport.ts";
-import { all, get, run, tx, type Db } from "../src/db.ts";
+import { setControl } from "../src/controls.ts";
+import { all, get, openDb, run, tx, type Db } from "../src/db.ts";
+import { control } from "../src/ops.ts";
 import {
   isImplementerId,
   limits,
@@ -28,6 +30,7 @@ import {
   requirePerson,
   upsertFromViewer,
 } from "../src/people.ts";
+import { rebuildFromAudit } from "../src/snapshot.ts";
 import {
   askQuestion,
   duplicateOf,
@@ -37,6 +40,7 @@ import {
 } from "../src/questions.ts";
 import { ApiError, DAY, GUARDRAIL_REASON, iso, sha256 } from "../src/util.ts";
 import { AGENT, makeEnv } from "./helpers.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -261,6 +265,124 @@ describe("people.ts effect/sql migration", () => {
     expect(isImplementerId(env.ctx, 602)).toBe(true);
     expect(publicImplementer(env.ctx, 602)?.source).toBe("accepted");
   });
+
+  it("excludes already-reported releases from hoarding penalty (#37697) and scales max_picked_leases under penalty (#38015)", async () => {
+    const env = makeEnv();
+    const endedAt = iso(env.ctx.now());
+    const taskId = get<{ id: string }>(env.ctx.db, "SELECT id FROM tasks WHERE base_state = 'open' AND kind = 'area-review' LIMIT 1")!.id;
+    const threshold = env.ctx.policy.leases.hoarding.non_submitted_releases_per_7d;
+
+    // #37697: already-reported releases above threshold must NOT trigger hoarding penalty or cut self-pick allowance.
+    seedPerson(env.ctx.db, 603, "erin", { tier: "T1" });
+    for (let i = 0; i <= threshold + 2; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-ar-${i}`, taskId, 603, "released", "already-reported", endedAt);
+    }
+    const erinLimits = limits(env.ctx, requirePerson(env.ctx, 603));
+    expect(erinLimits.lease_penalty).toBe(false);
+    expect(erinLimits.leases).toBe(12);
+    expect(erinLimits.max_picked_leases).toBe(6);
+
+    // #38015: under hoarding penalty, max_picked_leases scales from penalized leases (11 -> 5), not forced to 0.
+    seedPerson(env.ctx.db, 604, "frank", { tier: "T1" });
+    for (let i = 0; i <= threshold; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-pen-${i}`, taskId, 604, "released", "abandoned", endedAt);
+    }
+    const frankLimits = limits(env.ctx, requirePerson(env.ctx, 604));
+    expect(frankLimits.lease_penalty).toBe(true);
+    expect(frankLimits.leases).toBe(11);
+    expect(frankLimits.max_picked_leases).toBe(5);
+
+    // #38015: when penalized allowance drops to 1 lease, max_picked_leases is 0 and claim returns the accurate message.
+    const tok = await env.signIn(605, "grace");
+    expect((await env.req("PUT", "/api/v1/me/profile", { token: tok, body: { capability: { tracks: ["cryptography", "engineering", "general"], tools: ["python"] } } })).status).toBe(200);
+    for (let i = 0; i <= threshold; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-pen1-${i}`, taskId, 605, "released", "abandoned", endedAt);
+    }
+    setControl(env.ctx, "cap:person:605", { leases: 2 }, "test", "admin");
+    const graceLimits = limits(env.ctx, requirePerson(env.ctx, 605));
+    expect(graceLimits.lease_penalty).toBe(true);
+    expect(graceLimits.leases).toBe(1);
+    expect(graceLimits.max_picked_leases).toBe(0);
+
+    const refused = await env.req("POST", "/api/v1/leases/claim", { token: tok, body: { task: taskId, agent: AGENT } });
+    expect(refused.status).toBe(403);
+    const body = (await refused.json()) as { error: string; reason: string };
+    expect(body.error).toBe("limit-reached");
+    expect(body.reason).toBe("picked-leases: self-picking is unavailable under your current 1-lease allowance; use POST /api/v1/leases/next");
+  });
+
+  it("clears hoarding lease_penalty via clear-lease-penalty control, preserves future detection, and survives audit rebuild (#38501)", () => {
+    const env = makeEnv();
+    const taskId = get<{ id: string }>(env.ctx.db, "SELECT id FROM tasks WHERE base_state = 'open' LIMIT 1")!.id;
+    const h = env.ctx.policy.leases.hoarding;
+    const endedAt = iso(env.ctx.now());
+    seedPerson(env.ctx.db, 606, "heidi", {
+      tier: "T4",
+      tierInputs: {
+        accepted_outputs: 40,
+        matched_reviews: 70,
+        match_rate: 0.9,
+        findings_accepted: 5,
+        findings_refuted: 0,
+        reversal_last_30d: false,
+      },
+    });
+    const cooldownUntil = iso(new Date(env.ctx.now().getTime() + 3_600_000));
+    run(env.ctx.db, "UPDATE people SET cooldown_until = ? WHERE id = 606", cooldownUntil);
+
+    for (let i = 0; i <= h.non_submitted_releases_per_7d; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-clr-rel-${i}`, taskId, 606, "released", "other", endedAt);
+    }
+    for (let i = 0; i <= h.expiries_per_7d; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-clr-exp-${i}`, taskId, 606, "expired", null, endedAt);
+    }
+
+    const before = limits(env.ctx, requirePerson(env.ctx, 606));
+    expect(before.lease_penalty).toBe(true);
+    expect(before.leases).toBe(49);
+    expect(before.throughput.profile).toBeNull();
+
+    // Clearing the penalty resets the lookback cutoff to now, lifts lease_penalty, restores earned throughput, and clears cooldown.
+    const cleared = control(
+      env.ctx,
+      "operator:ssm",
+      { action: "clear-lease-penalty", person: 606, reason: "trusted contributor launcher misconfig fixed (#38501)" },
+      "req_clr_1",
+    );
+    expect(cleared).toEqual({
+      action: "clear-lease-penalty",
+      person: 606,
+      since: endedAt,
+      cleared_cooldown: true,
+    });
+    expect(requirePerson(env.ctx, 606).cooldown_until).toBeNull();
+
+    const after = limits(env.ctx, requirePerson(env.ctx, 606));
+    expect(after.lease_penalty).toBe(false);
+    expect(after.leases).toBeGreaterThanOrEqual(50);
+    expect(after.max_picked_leases).toBeGreaterThanOrEqual(25);
+    expect(after.throughput.profile?.source).toBe("earned");
+
+    // Rebuilding state from the public audit log preserves the penalty reset control.
+    const auditEntries = allAudit(env.ctx.db);
+    const freshDb = openDb(":memory:");
+    const freshCtx = { ...env.ctx, db: freshDb };
+    expect(rebuildFromAudit(freshCtx, auditEntries).ok).toBe(true);
+    seedPerson(freshDb, 606, "heidi", { tier: "T4" });
+    for (let i = 0; i <= h.non_submitted_releases_per_7d; i++) {
+      seedLeaseRow(freshDb, `LSE-clr-rel-${i}`, taskId, 606, "released", "other", endedAt);
+    }
+    expect(limits(freshCtx, requirePerson(freshCtx, 606)).lease_penalty).toBe(false);
+    freshDb.close();
+
+    // Future releases strictly after the reset still trigger hoarding penalty normally.
+    env.clock.advance(60_000);
+    const later = iso(env.ctx.now());
+    for (let i = 0; i <= h.non_submitted_releases_per_7d; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-clr-after-${i}`, taskId, 606, "released", "other", later);
+    }
+    expect(limits(env.ctx, requirePerson(env.ctx, 606)).lease_penalty).toBe(true);
+  });
 });
 
 describe("questions.ts effect/sql migration", () => {
@@ -395,8 +517,9 @@ describe("bugreport.ts effect/sql migration", () => {
   });
 
   it("never leaks SQL, bind parameters, or tokens in SQLite failure diagnostics", async () => {
-    const env = makeEnv();
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const diagnostics = fakeSqliteDiagnostics();
+    const env = makeEnv({ sqliteDiagnostics: diagnostics });
+    const warnSpy = diagnostics.warn;
     const secretToken = "shr_at_super_secret_token_999999";
     const prepareSpy = vi.spyOn(env.ctx.db, "prepare").mockImplementationOnce(() => {
       throw new Error("simulated sqlite failure");

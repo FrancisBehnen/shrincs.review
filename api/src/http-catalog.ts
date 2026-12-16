@@ -3,7 +3,7 @@ import { Effect, Layer, Schema } from "effect";
 import { publicProjectionJson } from "./http-public-projection.ts";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { SchemaJITCompiler } from "effect/schema";
-import { allDesignations, designationRow, publicDesignation } from "./autoreview.ts";
+import { allDesignations, claimedSeverityOf, designationRow, publicDesignation } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
 import { CurrentRequest } from "./http-boundary.ts";
 import { readErrors } from "./http-read-errors.ts";
@@ -17,7 +17,7 @@ const strings = Schema.Array(Schema.String);
 const Task = Schema.Struct({
   id: Schema.String, kind: Schema.String, title: Schema.String, state: Schema.String,
   backlog: Schema.optionalKey(Schema.Literal(true)),
-  withheld: Schema.optionalKey(Schema.Literals(["answered", "answer-in-review", "in-progress"])),
+  withheld: Schema.optionalKey(Schema.Literals(["answered", "answer-in-review", "in-progress", "guardrail-held"])),
   slots: Schema.Int, active: Schema.Int, fulfilled: Schema.Int,
   holders: Schema.Array(Schema.Struct({ id: Schema.Int, login: Schema.String, lease: Schema.String })),
   flagged: Schema.Boolean, skill_track: Schema.String, min_tier: Schema.String, tools_needed: strings,
@@ -158,7 +158,7 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handler
   }))
   .handle("designations", ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, { designations: allDesignations(ctx) })))
   .handle("designation", ({ endpoint, params }) => Effect.suspend(() => {
-    const designation = publicDesignation(designationRow(ctx, params.id));
+    const designation = publicDesignation(designationRow(ctx, params.id), claimedSeverityOf(ctx.repo, params.id));
     return designation ? Effect.succeed(publicProjectionJson(endpoint, designation)) : missing("not-found: designation");
   }));
 })).pipe(Layer.provide(taskReadLayer(ctx)));

@@ -17,8 +17,9 @@ export type TaskKind = (typeof TASK_KINDS)[number];
 export const SKILL_TRACKS = ["general", "engineering", "cryptography", "formal-methods", "writing"] as const;
 export type SkillTrack = (typeof SKILL_TRACKS)[number];
 
-export const TIERS = ["T0", "T1", "T2", "T3"] as const;
+export const TIERS = ["T0", "T1", "T2", "T3", "T4", "T5"] as const;
 export type Tier = (typeof TIERS)[number];
+export const TIER_RANK: Record<string, number> = { T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5 };
 
 export const AUTONOMY = ["autopilot", "supervised", "manual"] as const;
 export type Autonomy = (typeof AUTONOMY)[number];
@@ -192,6 +193,7 @@ export interface ReviewFrontMatter extends CommonFrontMatter {
   subject: string;
   subject_blob_sha: string;
   review_round: number;
+  task?: string;
   lease: string;
   verdict: VerdictKind;
   duplicate_of?: string; // FND-id when verdict is duplicate-of
@@ -246,6 +248,16 @@ export interface TaskFrontMatter extends CommonFrontMatter {
   paused?: boolean;
   retired?: boolean;
   scope_author_maintainer?: boolean;
+  /** Optional campaign slug (`campaigns/<slug>/campaign.yaml`) this task belongs to. */
+  campaign?: string;
+  /** Depth in a bounded follow-up fan-out tree (0 = seed task, 1 = depth-1 follow-up, ...). */
+  follow_up_depth?: number;
+  /** Maximum follow-up depth allowed from this task (inclusive; tasks at depth >= max spawn no further follow-ups). */
+  max_follow_up_depth?: number;
+  /** Minimum number of `follow_ups` required on a deliverable answering this task. */
+  follow_up_min?: number;
+  /** Maximum number of `follow_ups` allowed on a deliverable answering this task. */
+  follow_up_max?: number;
 }
 
 export interface LeadFrontMatter extends CommonFrontMatter {
@@ -375,19 +387,39 @@ export interface TierException {
   expires: string;
 }
 
-export const BUG_CREDIT_KINDS = ["bug", "feature"] as const;
+export const BUG_CREDIT_KINDS = ["bug", "feature", "security"] as const;
 export type BugCreditKind = (typeof BUG_CREDIT_KINDS)[number];
 
-export const BUG_CREDIT_SEVERITIES = ["blocker", "major", "feature", "minor", "cosmetic"] as const;
+/** The maintainer's credit grade (points-11). Security credits use these grades only. */
+export const BUG_CREDIT_GRADES = ["info", "low", "medium", "high", "critical"] as const;
+export type BugCreditGrade = (typeof BUG_CREDIT_GRADES)[number];
+
+/** Pre-points-11 grades: valid only on bug/feature entries granted before `BUG_CREDIT_LEGACY_CUTOFF`. */
+export const BUG_CREDIT_LEGACY_SEVERITIES = ["blocker", "major", "feature", "minor", "cosmetic"] as const;
+
+/** Legacy severities are accepted only when `granted_at` is strictly before this UTC date. */
+export const BUG_CREDIT_LEGACY_CUTOFF = "2026-12-15";
+
+/** Every key `bug_report_accepted` may carry: the grades plus the legacy severities. */
+export const BUG_CREDIT_SEVERITIES = [...BUG_CREDIT_GRADES, ...BUG_CREDIT_LEGACY_SEVERITIES] as const;
 export type BugCreditSeverity = (typeof BUG_CREDIT_SEVERITIES)[number];
 
-/** Maintainer-recorded platform bug or workflow feature report credit (governance/bug-credits.yaml). */
+/** GitHub security advisory ID, e.g. GHSA-xxxx-xxxx-xxxx (required on, and only on, `kind: security`). */
+export const GHSA_ID_RE = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
+
+/** GitHub login shape, as written into issue attribution lines and `shrincs-report` markers. */
+export const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+
+/** Maintainer-recorded platform bug, workflow feature or platform security report credit (governance/bug-credits.yaml). */
 export interface BugCreditEntry {
-  issue: number;
+  /** Required for bug/feature; optional for security (a public issue may not exist). */
+  issue?: number;
   reporter: number;
   login?: string;
   kind: BugCreditKind;
   severity: BugCreditSeverity;
+  /** GitHub advisory ID; required when kind is security, not allowed otherwise. */
+  advisory?: string;
   pr?: number;
   reason: string;
   granted_by: string;
@@ -533,6 +565,10 @@ export interface PointsPolicy {
   breadth_bonus?: BreadthBonusPolicy;
   /** Owner decision 2026-12-14 (points-7): credit to reporter of a platform bug or feature issue fixed by a maintainer PR. */
   bug_report_accepted?: Partial<Record<BugCreditSeverity, number>>;
+  /** Owner decision 2026-12-15 (points-11): credit for an accepted platform security report (GitHub advisory). Uncapped. */
+  security_report_accepted?: Partial<Record<BugCreditGrade, number>>;
+  /** Per-reporter cap on bug/feature credits granted within any rolling 7-day window (points-11, owner decision 2026-12-15). Absent = uncapped. */
+  bug_report_cap_7d?: number;
   pair_cap_per_30d: number;
   probation_points_threshold?: number;
 }
@@ -551,8 +587,19 @@ export interface GovernanceRoster {
   org_admins?: { id: number; login: string; role: "owner" | "admin"; source: string; date: string }[];
   /** Platform bug and workflow feature report credits (governance/bug-credits.yaml). Optional: absent = none. */
   bug_credits?: BugCreditEntry[];
+  /** Trusted platform bug/feature reporters (governance/trusted-reporters.yaml). Optional: absent = none. */
+  trusted_reporters?: TrustedReporter[];
   /** Project team accounts omitted from competitive leaderboard rankings while retaining named credit and tier permissions (governance/unranked.yaml). Optional: absent = none. */
   unranked?: UnrankedAccount[];
+}
+
+export interface TrustedReporter {
+  id: number;
+  login: string;
+  reason: string;
+  granted_by: string;
+  granted_at: string;
+  expires: string;
 }
 
 export interface UnrankedAccount {
@@ -590,6 +637,8 @@ export interface RepoContent {
   coverage: RecordFile<Record<string, unknown>>[];
   people: RecordFile<PersonFile>[];
   governance: GovernanceRoster;
+  /** Parameterized external-repo campaign manifests (`campaigns/<slug>/campaign.yaml`). */
+  campaigns?: import("./campaigns.ts").CampaignFile[];
 }
 
 export interface FindingBundle {

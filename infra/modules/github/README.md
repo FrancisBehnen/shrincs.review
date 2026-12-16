@@ -71,7 +71,7 @@ with the reason stated in the PR.
      with source **`shrincs-review-bot`**, not "any source" (T-22). Add **`ci-merge-group`** with source GitHub
      Actions as a second required check (ADR 0027; production sets `require_ci_merge_group = true`).
      `ci-merge-group` requires success from both `queue-build` and `queue-test` on merge groups. Do not
-     require those jobs separately or add `record-pr`, `push-scope`, `check` or `infra` as required contexts.
+     require those jobs separately or add `record-pr`, `push-scope`, `check-unit`, `check-e2e`, `check` or `infra` as required contexts.
      The ADR 0036 verifier requires the
      whole group workflow to succeed, including `infra`. If the picker only lists checks it has seen, open a
      test PR first so that hygiene posts `shrincs-gate` once, then come back.
@@ -138,7 +138,9 @@ need owner identity data such as a billing email. They also feed the read-only d
 - Require 2FA for members, and set the base permission to Read.
 - Default `GITHUB_TOKEN` permissions: restricted. Actions may not create or approve PRs.
 - Require actions pinned to a full-length commit SHA.
-- **No self-hosted runners** registered at all.
+- **No self-hosted runners** registered at all. (A **GitHub-hosted Larger Runner** pool such as `shrincs-platform`,
+  referenced by the repository variable `CI_PLATFORM_RUNNER`, is permitted and isolates platform `ci.yml` / `site.yml`
+  jobs from the shared 4-core runner pool while keeping ephemeral GitHub-managed VM isolation.)
 - No Actions secrets at repo, org or environment level.
 - Secret Scanning and Push Protection on, and Private Vulnerability Reporting on.
 

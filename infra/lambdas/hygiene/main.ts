@@ -2,8 +2,11 @@
 // GitHub access uses an installation token from `broker-hygiene` (BROKER_FUNCTION_NAME); Task API calls are HMAC-signed.
 // Discussions: the current handler creates none, so the DISCUSSION_QUEUE_URL token bucket is not used yet (ADR 5025);
 // SQS records reaching this function are logged and acknowledged.
+import type { Designation } from "../../../checker/src/auto-review.ts";
 import type { Tier } from "../../../checker/src/model.ts";
 import * as Effect from "effect/Effect";
+import * as EffectLogger from "effect/Logger";
+import * as References from "effect/References";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
 import { S3ObjectStore } from "../lib/aws/s3.ts";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
@@ -15,6 +18,7 @@ import type { FetchLike, FunctionInvoker, SecretStore, TokenSource } from "../li
 import { TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import {
+  DesignationsCache,
   HeadFileCache,
   HeadTrees,
   PeopleCache,
@@ -26,7 +30,7 @@ import {
   validateMergeTreeEffect,
   type SnapshotPerson,
 } from "./adapters.ts";
-import { handleHygiene, PR_REEVALUATE, REVIEW_REEVALUATE, type HygieneDeps, type HygieneResult } from "./handler.ts";
+import { handleHygieneEffect, PR_REEVALUATE, REVIEW_REEVALUATE, type HygieneDeps, type HygieneResult } from "./handler.ts";
 import type { QueueCheckpoint } from "./queue-attempt.ts";
 import {
   reconcileQueueEligibilityEffect,
@@ -81,6 +85,15 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   if (verifyCi && !cfg.QUEUE_CI_BUCKET) throw new Error("hygiene: missing QUEUE_CI_BUCKET");
   const checkpoint = verifyCi ? { bucket: cfg.QUEUE_CI_BUCKET!, store: ports.queueStore ?? new S3ObjectStore() } : undefined;
   const log = ports.logger ?? makeLogger({ fn: "hygiene" });
+  // Effect log events go to the same JSON lines as `log` (message as `msg`, annotations as fields).
+  const effectLogs = EffectLogger.layer([EffectLogger.make(({ logLevel, message, fiber }) => {
+    const msg = (Array.isArray(message) ? message : [message]).map(String).join(" ");
+    const fields = fiber.getRef(References.CurrentLogAnnotations);
+    if (logLevel === "Fatal" || logLevel === "Error") log.error(msg, fields);
+    else if (logLevel === "Warn") log.warn(msg, fields);
+    else if (logLevel === "Info") log.info(msg, fields);
+    else log.debug(msg, fields);
+  })]);
   const tokens = ports.tokens ?? new BrokerTokenSource(ports.invoker, cfg.BROKER_FUNCTION_NAME);
   // Reads go through a second broker when one is configured (another App's installation, so another hourly limit).
   // Check runs, comments and every other write stay on `tokens`: Ruleset M accepts `shrincs-gate` only from that App.
@@ -98,6 +111,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   const api = new TaskApiClient({ base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: timedFetch("api_http"), sleep: timedSleep });
   const trustedLoader = new TrustedConfigLoader(cfg.DEFAULT_BRANCH ?? "main", 5 * 60_000, Date.now, ports.scratchDir);
   const people = new PeopleCache();
+  const designationsCache = new DesignationsCache();
   // Kept across invocations of this instance: records parsed and checked before are not parsed or checked again.
   const treeValidation = new TreeValidation();
   const headFiles = new HeadFileCache();
@@ -185,15 +199,38 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
             validateTree: (pr, paths, groupSha, authorTiers) => runHttpClient(Effect.gen(function* () {
               // Snapshot tiers for every person (cached), then the author's live tier on top (issue 2890).
               const tiers = new Map<number, Tier>();
+              // Without the snapshot everyone but the author gets the stricter T1 default (fails closed), visibly.
               const snapshot = yield* readPeopleEffect([]).pipe(
-                Effect.catch(() => Effect.succeed(new Map<number, SnapshotPerson>())),
+                Effect.catch((error) =>
+                  Effect.logWarning("hygiene.people_read_failed").pipe(
+                    Effect.annotateLogs({
+                      delivery: event.delivery, kind: event.kind, pr: pr.number, step: "validate_tree",
+                      fallback: "default-tier", error: error instanceof Error ? error.message : String(error),
+                    }),
+                    Effect.provide(effectLogs),
+                    Effect.as(new Map<number, SnapshotPerson>()),
+                  ),
+                ),
               );
               for (const [id, p] of snapshot) tiers.set(id, p.tier);
               if (authorTiers) for (const [id, t] of authorTiers) tiers.set(id, t);
+              const designations = yield* designationsCache.getEffect(api, timedSleep, []).pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning("hygiene.designations_read_failed").pipe(
+                    Effect.annotateLogs({
+                      delivery: event.delivery, kind: event.kind, pr: pr.number, step: "validate_tree",
+                      fallback: "empty-designations", error: error instanceof Error ? error.message : String(error),
+                    }),
+                    Effect.provide(effectLogs),
+                    Effect.as(new Map<string, Designation>()),
+                  ),
+                ),
+              );
               return yield* validateMergeTreeEffect(gh, trees, trusted, pr, paths, {
                 groupSha,
                 sleep: timedSleep,
                 tiers: tiers.size > 0 ? tiers : undefined,
+                designations: designations.size > 0 ? designations : undefined,
                 memo: treeValidation,
               });
             })),
@@ -204,7 +241,14 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
         const res = checkpoint && (event.merge_group || event.workflow_run)
           ? yield* reconcileQueueGateEffect(gh, event, loadDeps, checkpoint)
           : yield* loadDepsEffect().pipe(
-              Effect.flatMap((deps) => Effect.tryPromise({ try: () => handleHygiene(event, deps), catch: (e) => e })),
+              // Run as a Promise, as before, with the handler's Effect log events (e.g. `hygiene.comment_failed`) on `log`.
+              // The Promise boundary is kept on purpose: runPromise rejects with a squashed defect too, which
+              // `catch: e => e` turns into a failure that the Effect.catch below logs as hygiene.failed. Yielding the
+              // effect directly would let defects bypass that handler.
+              Effect.flatMap((deps) => Effect.tryPromise({
+                try: () => Effect.runPromise(handleHygieneEffect(event, deps).pipe(Effect.provide(effectLogs))),
+                catch: (e) => e,
+              })),
             );
         log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used, step_ms: steps.report(), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
         return res;
@@ -240,16 +284,21 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       log.info("hygiene.other-repo", { delivery: event.delivery });
       return { evaluated: [], closed: [], intake: [] };
     }
-    // Check-run and check-suite events change nothing the gate decides (handleHygiene ignores them), but loading the
-    // trusted policy for them cost one to two GitHub calls each: thousands an hour once CI ran on every PR, enough to
-    // exhaust the App's hourly limit (2026-12-13). Drop them before any GitHub call.
-    if (/^check_(?:run|suite)\./.test(event.kind)) {
+    const isFailedRecordPrCheck =
+      event.kind === "check_run.completed" &&
+      event.check?.name === "record-pr" &&
+      event.check.conclusion === "failure" &&
+      event.check.app_slug === "github-actions" &&
+      (event.check.pull_requests?.length ?? 0) > 0;
+    // Check-run and check-suite events change nothing the gate decides (except auto-closing a failed `record-pr` run),
+    // and loading the trusted policy for passing/in-progress runs cost thousands of calls an hour (2026-12-13).
+    if (/^check_(?:run|suite)\./.test(event.kind) && !isFailedRecordPrCheck) {
       return { evaluated: [], closed: [], intake: [], skipped: "check-event" };
     }
     // Queue notifications and unrelated webhooks must not trigger a cold policy reload.
     // Workflow and group events have their own checkpoint handling below.
     if (!event.merge_group && !event.workflow_run && !REVIEW_REEVALUATE.test(event.kind)
-      && event.kind !== "pull_request.closed" && !PR_REEVALUATE.test(event.kind)) {
+      && event.kind !== "pull_request.closed" && !PR_REEVALUATE.test(event.kind) && !isFailedRecordPrCheck) {
       return { evaluated: [], closed: [], intake: [] };
     }
     return yield* runNormalizedEventEffect(event);

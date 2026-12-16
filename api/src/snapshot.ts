@@ -21,6 +21,7 @@ import { QUEUE_OP, REVIEW_OP, questionViews } from "./questions.ts";
 import { DIGEST_SUFFIX, SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restoreDigestTask, restoreSourcingTask } from "./replenish.ts";
 import { MISALIGNMENT_SUFFIX, replayGraveyardMissionAudit, restoreMisalignmentTask } from "./graveyard-mission.ts";
 import { canonical, iso, parseIdNumber, parseJson, sha256 } from "./util.ts";
+import { preloadEarnedActivity } from "./throughput.ts";
 import { replayPlacement, replayWindow, windowStatus } from "./window.ts";
 
 const keyring = (ctx: Ctx) => effectiveKeyring(ctx.config.minisignKeys ?? [], ctx.config.minisignPubkey);
@@ -65,8 +66,35 @@ export function protocolInfo(ctx: Ctx, version: string): { version: string; text
   return null;
 }
 
-/** Highest released version whose `versions/protocol-v<v>.txt.minisig` verifies against its own file, or null. */
+interface SignedVersionMemo {
+  readonly repoRoot: string;
+  readonly repo: Ctx["repo"];
+  readonly minisignKeys: Ctx["config"]["minisignKeys"] | undefined;
+  readonly minisignPubkey: Ctx["config"]["minisignPubkey"];
+  readonly version: string | null;
+}
+
+/** One entry per context; content sync swaps repoRoot and repo, so either change recomputes. */
+const signedVersionMemo = new WeakMap<Ctx, SignedVersionMemo>();
+
+/**
+ * Highest released version whose `versions/protocol-v<v>.txt.minisig` verifies against its own file, or null.
+ * /status and MCP call this on every request; the directory scan and minisign checks only rerun when the content
+ * checkout (repoRoot or the imported repo) or the configured keyring changes.
+ */
 export function lastSignedProtocolVersion(ctx: Ctx): string | null {
+  const { repoRoot, repo } = ctx;
+  const { minisignKeys, minisignPubkey } = ctx.config;
+  const memo = signedVersionMemo.get(ctx);
+  if (memo && memo.repoRoot === repoRoot && memo.repo === repo && memo.minisignKeys === minisignKeys && memo.minisignPubkey === minisignPubkey) {
+    return memo.version;
+  }
+  const version = scanSignedProtocolVersion(ctx);
+  signedVersionMemo.set(ctx, { repoRoot, repo, minisignKeys, minisignPubkey, version });
+  return version;
+}
+
+function scanSignedProtocolVersion(ctx: Ctx): string | null {
   const dir = join(ctx.repoRoot, "protocol", "versions");
   if (!existsSync(dir)) return null;
   const signed = readdirSync(dir)
@@ -199,6 +227,7 @@ function snapshotContext(ctx: Ctx): Ctx {
 /** Export needs the full history, while HTTP bounds both leases and audit. */
 const readSnapshotSegments = Effect.fn("Snapshot.segments")(function* (ctx: Ctx, history: "all" | number, allTasks = history === "all") {
   const sql = yield* SqlClient.SqlClient;
+  preloadEarnedActivity(ctx);
   // Projecting a profile can audit a throughput grant or expiry. Include it in this same audit head.
   const people = (yield* sql<PersonRow>`SELECT * FROM people ORDER BY id`).map((p) => publicPerson(ctx, p));
   return {
@@ -374,9 +403,11 @@ export function rebuildFromAudit(ctx: Ctx, entries: AuditEntry[]): { ok: boolean
             }
             case "lease.issue": {
               const pointsLockedVal = d.points_locked === null || d.points_locked === undefined ? null : Number(d.points_locked);
-              yield* sql`INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, points_locked, state, last_checkpoint_at)
+              const exclusiveVal = d.exclusive === true ? 1 : 0;
+              const pickedVal = d.picked === true ? 1 : 0;
+              yield* sql`INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, points_locked, state, last_checkpoint_at, exclusive, picked)
                 VALUES (${e.object}, ${s("task")}, ${Number(d.slot)}, ${Number(d.holder)}, ${s("kind")}, ${JSON.stringify(d.agent ?? {})},
-                  ${s("issued_at")}, ${s("issued_at")}, ${s("expires_at")}, ${s("hard_deadline")}, ${pointsLockedVal}, 'active', ${s("issued_at")})`;
+                  ${s("issued_at")}, ${s("issued_at")}, ${s("expires_at")}, ${s("hard_deadline")}, ${pointsLockedVal}, 'active', ${s("issued_at")}, ${exclusiveVal}, ${pickedVal})`;
               for (const rid of (d.reserved_ids as string[]) ?? []) {
                 yield* sql`INSERT INTO lease_ids (id, lease, prefix, person, at, preallocated) VALUES (${rid}, ${e.object}, ${rid.split("-")[0] as string}, ${Number(d.holder)}, ${e.at}, 1)`;
               }
@@ -459,6 +490,18 @@ export function rebuildFromAudit(ctx: Ctx, entries: AuditEntry[]): { ok: boolean
             case "person.cooldown":
               yield* sql`UPDATE people SET cooldown_until = ${s("cooldown_until")} WHERE id = ${Number(e.object.slice(1))}`;
               break;
+            case "control.clear-lease-penalty": {
+              const id = Number(e.object.slice(1));
+              const since = s("since") ?? e.at;
+              if (Number.isInteger(id) && id > 0) {
+                const scope = `penalty-reset:${id}`;
+                const value = JSON.stringify({ since });
+                yield* sql`INSERT INTO controls (scope, value, reason, by, at) VALUES (${scope}, ${value}, ${e.reason ?? ""}, ${e.actor}, ${e.at})
+                  ON CONFLICT(scope) DO UPDATE SET value = excluded.value, reason = excluded.reason, by = excluded.by, at = excluded.at`;
+                yield* sql`UPDATE people SET cooldown_until = NULL WHERE id = ${id}`;
+              }
+              break;
+            }
             case "task.flag":
               yield* sql`UPDATE tasks SET flagged = 1 WHERE id = ${e.object}`;
               break;

@@ -10,7 +10,7 @@ import { hasNativeGitHubEffect } from "./github.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, DAY, HOUR, MIN, addMs, iso, randomToken, safeEqual, sha256, utcDay } from "./util.ts";
-import { standing } from "./onboarding.ts";
+import { maxRechecksPerDay, parseRecheckCount, standing } from "./onboarding.ts";
 import { entryBar, isMaintainer, refreshTier, requirePerson, upsertFromViewer, personRow } from "./people.ts";
 
 export type Role = "contributor" | "maintainer" | "orchestrator";
@@ -191,7 +191,7 @@ const awaitAbortSignal = (signal: AbortSignal): Effect.Effect<never, ApiError> =
   });
 
 /** Run a native GitHub Effect directly under request/shutdown cancellation without a Promise round-trip. */
-export const runGitHubEffect = Effect.fnUntraced(function* <A>(
+export const runGitHubEffect = Effect.fn("Auth.runGitHub")(function* <A>(
   cancellation: AuthCancellation | undefined,
   effect: Effect.Effect<A, ApiError>,
 ) {
@@ -209,7 +209,7 @@ export const runGitHubEffect = Effect.fnUntraced(function* <A>(
 });
 
 /** Race only the transport. A late result must never own a SQLite continuation. */
-export const githubRequestEffect = Effect.fnUntraced(function* <A>(
+export const githubRequestEffect = Effect.fn("Auth.githubRequest")(function* <A>(
   cancellation: AuthCancellation | undefined, request: (signal: AbortSignal) => Promise<A>,
 ) {
   const transport = Effect.tryPromise({
@@ -233,7 +233,7 @@ export function awaitGitHub<A>(cancellation: AuthCancellation | undefined, reque
 }
 
 /** Store the device flow and its redacted audit entry together. */
-export const deviceStartEffect = Effect.fnUntraced(function* (ctx: Ctx, requestId: string, cancellation?: AuthCancellation) {
+export const deviceStartEffect = Effect.fn("Auth.deviceStart")(function* (ctx: Ctx, requestId: string, cancellation?: AuthCancellation) {
   const d = hasNativeGitHubEffect(ctx.github, "startDeviceFlow")
     ? yield* runGitHubEffect(cancellation, ctx.github.startDeviceFlowEffect!())
     : yield* githubRequestEffect(cancellation, (signal) => ctx.github.startDeviceFlow(signal));
@@ -265,7 +265,7 @@ export function deviceStart(...args: Parameters<typeof deviceStartEffect>): Prom
 const activeDevicePolls = new Set<string>();
 
 /** Perform one client-driven poll; GitHub's slow_down changes the next interval. */
-export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken: string, requestId: string, cancellation?: AuthCancellation) {
+export const devicePollEffect = Effect.fn("Auth.devicePoll")(function* (ctx: Ctx, pollToken: string, requestId: string, cancellation?: AuthCancellation) {
   if (cancellation?.signal.aborted || cancellation?.shutdown.aborted) {
     return yield* Effect.fail(new ApiError("unavailable", "request-aborted"));
   }
@@ -373,7 +373,7 @@ export function devicePoll(...args: Parameters<typeof devicePollEffect>): Promis
 }
 
 /** Exchange a GitHub user token for a project session. The GitHub token goes out of scope here (discarded). */
-export const signInEffect = Effect.fnUntraced(function* (ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string, cancellation?: AuthCancellation) {
+export const signInEffect = Effect.fn("Auth.signIn")(function* (ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string, cancellation?: AuthCancellation) {
   const now = ctx.now();
   const from = new Date(now.getTime() - 365 * DAY);
   const viewer = hasNativeGitHubEffect(ctx.github, "fetchViewer")
@@ -500,7 +500,8 @@ export function refreshSession(ctx: Ctx, refreshToken: string, requestId: string
       revokeForReuse(reusedSession);
       return null;
     }
-    if (s.revoked_at || !s.refresh_expires || s.refresh_expires <= iso(now)) throw new ApiError("unauthenticated", "refresh-token-expired");
+    if (s.revoked_at) throw new ApiError("unauthenticated", "refresh-token-revoked");
+    if (!s.refresh_expires || s.refresh_expires <= iso(now)) throw new ApiError("unauthenticated", "refresh-token-expired");
     const personRow = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
@@ -574,29 +575,38 @@ export function revokeSession(ctx: Ctx, person: number, sessionId: string, reque
   });
 }
 
-/** Recheck tier, at most once per identity per UTC day (REQ-211). Re-queries public GitHub data by login. */
-export const recheckTierEffect = Effect.fnUntraced(function* (ctx: Ctx, person: number, requestId: string, cancellation?: AuthCancellation) {
+/** Recheck tier, at most `recheck_per_day` times per identity per UTC day (policy/tiers.yaml, REQ-211). Re-queries public GitHub data by login. */
+export const recheckTierEffect = Effect.fn("Auth.recheckTier")(function* (ctx: Ctx, person: number, requestId: string, cancellation?: AuthCancellation) {
   const p = personRow(ctx, person);
   if (!p) return yield* Effect.fail(new ApiError("unauthenticated"));
   const now = ctx.now();
   const today = utcDay(now);
   const key = `recheck:${person}:${today}`;
   const tomorrow = new Date(`${today}T00:00:00.000Z`).getTime() + DAY;
-  // Atomically reserve the daily slot before external GitHub I/O so parallel requests cannot fan out N GraphQL calls.
+  const maxRechecks = maxRechecksPerDay(ctx);
+  // Atomically reserve a daily slot before external GitHub I/O so parallel requests cannot fan out N GraphQL calls.
   yield* authTransaction(ctx, cancellation, () => {
-    if (getMeta(ctx.db, key)) {
-      throw new ApiError("rate-limited", "recheck-tier-1-per-day", Math.ceil((tomorrow - now.getTime()) / 1000));
+    const count = parseRecheckCount(getMeta(ctx.db, key));
+    if (count >= maxRechecks) {
+      throw new ApiError("rate-limited", `recheck-tier-${maxRechecks}-per-day`, Math.ceil((tomorrow - now.getTime()) / 1000));
     }
-    setMeta(ctx.db, key, iso(now));
+    setMeta(ctx.db, key, String(count + 1));
   });
   const releaseKey = () =>
-    runSqlSync(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`DELETE FROM meta WHERE key = ${key}`;
-      }),
-    );
+    tx(ctx.db, () => {
+      const count = parseRecheckCount(getMeta(ctx.db, key));
+      if (count <= 1) {
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DELETE FROM meta WHERE key = ${key}`;
+          }),
+        );
+      } else {
+        setMeta(ctx.db, key, String(count - 1));
+      }
+    });
   const from = new Date(now.getTime() - 365 * DAY);
   const ghResult = yield* Effect.result(
     hasNativeGitHubEffect(ctx.github, "fetchUser")
@@ -614,7 +624,6 @@ export const recheckTierEffect = Effect.fnUntraced(function* (ctx: Ctx, person: 
   }
   const entryInputs = entryBar(ctx, v, ctx.now()).inputs;
   return yield* authTransaction(ctx, cancellation, () => {
-    setMeta(ctx.db, key, iso(ctx.now()));
     const t = refreshTier(ctx, person, entryInputs, requestId);
     if (t.prior !== t.tier) {
       appendAudit(ctx.db, { at: iso(ctx.now()), actor: `u${person}`, op: "person.tier", object: `u${person}`, prior_state: t.prior, new_state: t.tier, reason: "recheck-tier", request_id: requestId, data: { inputs: t.inputs } });

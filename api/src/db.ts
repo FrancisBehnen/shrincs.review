@@ -280,6 +280,54 @@ const MIGRATIONS: string[] = [
      at TEXT NOT NULL
    );
    CREATE INDEX misalignment_checks_mis ON misalignment_checks(misalignment_id, outcome);`,
+  // v19: power-user issue selection: ephemeral 3-minute pre-lease reservations (non-audited, like device_flows/idempotency),
+  // C-level exclusive active-lease constraint for single-holder tasks, self-picked lease tracking (50% cap), and open-task index.
+  `CREATE TABLE lease_reservations (
+     id TEXT PRIMARY KEY,
+     task TEXT NOT NULL,
+     holder INTEGER NOT NULL,
+     agent TEXT,
+     profile TEXT,
+     state TEXT NOT NULL DEFAULT 'pending',
+     lease_id TEXT,
+     created_at TEXT NOT NULL,
+     expires_at TEXT NOT NULL,
+     ended_at TEXT
+   );
+   CREATE UNIQUE INDEX lease_reservations_one_pending_per_task ON lease_reservations(task) WHERE state = 'pending';
+   CREATE UNIQUE INDEX lease_reservations_one_pending_per_holder ON lease_reservations(holder) WHERE state = 'pending';
+   CREATE INDEX lease_reservations_pending_expires ON lease_reservations(expires_at) WHERE state = 'pending';
+   CREATE INDEX lease_reservations_holder_task ON lease_reservations(holder, task, ended_at);
+   ALTER TABLE leases ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE leases ADD COLUMN picked INTEGER NOT NULL DEFAULT 0;
+   CREATE UNIQUE INDEX leases_one_active_exclusive ON leases(task) WHERE state = 'active' AND exclusive = 1;
+   CREATE INDEX leases_holder_picked ON leases(holder, picked, state) WHERE picked = 1;
+   CREATE INDEX tasks_open_kind_prio ON tasks(kind, priority DESC, available_at, id) WHERE base_state = 'open';`,
+  // v20: covering index on prs(author, state, failing_since, updated_at) so per-contributor high-clip velocity
+  // and open-PR hygiene checks in throughputOf / snapshot never full-scan the prs table.
+  `CREATE INDEX IF NOT EXISTS prs_author_state_updated ON prs(author, state, failing_since, updated_at);`,
+  // v21: bind a finding designation to the finding record it judged. `auto_review_jobs.finding_hash` is the hash of
+  // the finding record sent at dispatch; the designation copies it, and derivation ignores a designation whose finding
+  // record has since changed (an amended claimed_severity cannot re-target an earlier judgement). NULL = not recorded
+  // (objects, rows from before v21): such designations apply as before.
+  `ALTER TABLE auto_review_jobs ADD COLUMN finding_hash TEXT;
+   ALTER TABLE designations ADD COLUMN finding_hash TEXT;`,
+  // v22: partial covering index for linkedAccounts() (`SELECT DISTINCT reviewer, author ... WHERE violation = 1`),
+  // which runs on every settlement and derivation. Without it the planner walks the UNIQUE autoindex for DISTINCT and
+  // fetches every table row to test `violation`. Violations are rare, so the index stays small.
+  `CREATE INDEX IF NOT EXISTS review_history_violation ON review_history(reviewer, author) WHERE violation = 1;`,
+  // v23: external-repo campaigns and depth-bounded follow-up fan-out (`campaigns/<slug>/campaign.yaml`).
+  // Tracks campaign membership, parent task lineage, current/maximum follow-up depth, and per-task follow-up count bounds
+  // so depth-0 seed tasks can require N follow-ups while terminal depth-k follow-ups never spawn grandchildren.
+  `ALTER TABLE tasks ADD COLUMN campaign TEXT;
+   ALTER TABLE tasks ADD COLUMN parent_task TEXT;
+   ALTER TABLE tasks ADD COLUMN follow_up_depth INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE tasks ADD COLUMN max_follow_up_depth INTEGER;
+   ALTER TABLE tasks ADD COLUMN follow_up_min INTEGER;
+   ALTER TABLE tasks ADD COLUMN follow_up_max INTEGER;
+   CREATE INDEX IF NOT EXISTS tasks_campaign ON tasks(campaign) WHERE campaign IS NOT NULL;`,
+  // v24: the per-day report limits (`REPORT_LIMITS`) count the day's rows on every report.
+  `CREATE INDEX IF NOT EXISTS reports_at ON reports(at);`,
 ];
 
 export function openDb(path = ":memory:"): Db {

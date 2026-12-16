@@ -13,13 +13,15 @@ import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, iso, randomToken, utcDay } from "./util.ts";
 import { ISSUE_FILING_BUDGET_MS } from "./issuefiler.ts";
+import { GITHUB_LOGIN_RE, activeTrustedReporter } from "@shrincs/checker";
 
 export const BUG_KINDS = ["bug", "feature"] as const;
 export type BugKind = (typeof BUG_KINDS)[number];
 export const BUG_COMPONENTS = ["site", "api", "mcp", "gate", "merge-queue", "leases", "auth", "docs", "protocol", "other"] as const;
 export const BUG_SEVERITIES = ["blocker", "major", "minor", "cosmetic"] as const;
 export const BUG_FREQUENCIES = ["always", "sometimes", "once", "unknown"] as const;
-export const BUG_LIMITS = { perPersonPerDay: 5, globalPerDay: 60, plusOnePerPersonPerDay: 10 };
+export const BUG_LIMITS = { perPersonPerDay: 25, globalPerDay: 500, plusOnePerPersonPerDay: 25 };
+export const TRUSTED_REPORTER_LABEL = "trusted-reporter";
 
 type Field = { type: "string" | "array"; max: number; required?: boolean; enum?: readonly string[]; items?: number; description: string };
 /** One schema for the API and the MCP tool, mirrored by .github/ISSUE_TEMPLATE/bug.yml. */
@@ -115,8 +117,35 @@ const REDACTIONS: [string, RegExp][] = [
   ["secrets object", /"secrets"\s*:\s*\{[^}]*\}/g],
   ["email address", /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g],
   ["long hex secret", /\b[0-9a-fA-F]{64,}\b(?![^\n]*(commit|sha|blob|hash|txid))/g],
-  ["seed phrase", /\b(?:[a-z]{3,8}\s+){11,23}[a-z]{3,8}\b/g],
 ];
+
+const VALID_SEED_WORD_COUNTS = new Set([12, 15, 18, 21, 24]);
+const SEED_PHRASE_CANDIDATE_RE = /\b[a-z]{3,8}(?:\s+[a-z]{3,8}){11,}\b/g;
+// Common lowercase English words (3-8 letters) that are not in the BIP-39 English wordlist.
+const NON_BIP39_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "but", "not", "into", "onto", "upon",
+  "after", "without", "within", "through", "against", "since", "unless", "while",
+  "whether", "although", "though", "however", "instead", "despite", "than",
+  "his", "her", "hers", "him", "its", "our", "ours", "your", "yours", "them", "their", "theirs",
+  "these", "those", "each", "every", "both", "most", "much", "many", "none",
+  "here", "perhaps", "quite", "neither", "less", "least",
+  "was", "were", "are", "has", "had", "been", "being", "does", "did", "done", "doing",
+  "would", "could", "should", "shall", "might", "must", "cannot",
+  "having", "getting", "making", "taking", "coming", "going", "saying", "using",
+  "calling", "sending", "working", "running", "missing", "failing",
+  "returned", "failed", "expected", "happened", "created", "updated", "deleted",
+  "removed", "changed", "matched", "started", "stopped", "checked", "passed",
+  "opened", "closed", "called", "looked", "seemed", "wanted", "needed", "tried",
+  "showed", "turned", "kept", "came", "went", "made", "said", "told", "gave",
+  "took", "seen", "known", "shown", "given", "taken", "written", "chosen", "spoken",
+  "lease", "leases", "task", "tasks", "server", "endpoint", "protocol", "release",
+  "bugs", "errors", "fields", "values", "issues", "reports", "records", "results",
+  "checks", "tests", "lines", "files", "links", "pages", "calls", "cases", "works",
+  "codes", "fixes", "passes", "opens", "reads", "sends", "writes", "uses", "shows",
+  "returns", "fails", "means", "seems", "wants", "needs", "looks", "makes", "takes",
+  "gives", "comes", "goes", "says", "tells", "keeps", "turns", "starts", "stops",
+  "runs", "gets", "sets", "puts", "adds", "cuts", "hits", "sits", "fits", "lets",
+]);
 
 export function redact(input: BugInput): { clean: BugInput; removed: { field: string; kind: string; count: number }[] } {
   const removed: { field: string; kind: string; count: number }[] = [];
@@ -127,6 +156,15 @@ export function redact(input: BugInput): { clean: BugInput; removed: { field: st
       t = t.replace(re, () => { n++; return `[removed: ${kind}]`; });
       if (n) removed.push({ field, kind, count: n });
     }
+    let seedCount = 0;
+    t = t.replace(SEED_PHRASE_CANDIDATE_RE, (match) => {
+      const words = match.split(/\s+/);
+      if (!VALID_SEED_WORD_COUNTS.has(words.length)) return match;
+      if (words.some((w) => NON_BIP39_STOPWORDS.has(w))) return match;
+      seedCount++;
+      return "[removed: seed phrase]";
+    });
+    if (seedCount) removed.push({ field, kind: "seed phrase", count: seedCount });
     return t;
   };
   const clean: BugInput = {};
@@ -142,20 +180,93 @@ export interface ServerFacts { reported_at: string; protocol_version: string; pr
 
 const fence = (s: string) => `\`\`\`\n${s.replace(/```/g, "ˋˋˋ")}\n\`\`\``;
 // Never notify anyone or create cross-repo backlinks outside shrincsnet from a filed GitHub issue (protocol F4, F5).
+const EXTERNAL_GH_URL_ONLY_RE = /\b(https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[^/\s]+\/[^/\s]+\/(?:issues|pull|pulls|discussions|commit|commits)(?:\/[^\s<>)\]`]*)?)/gi;
+
+function neutralizeExternalUrlsInSegment(seg: string, prevEndedWithBacktick: boolean): string {
+  // If the non-code segment itself contains an unmatched backtick (e.g. escaped \` or mismatched ``),
+  // wrapping in `...` could pair with it in GFM; break the host with a zero-width space instead.
+  if (seg.includes("`")) {
+    return seg.replace(EXTERNAL_GH_URL_ONLY_RE, (url) => url.replace(/(github\.)(com\/)/i, "$1\u200b$2"));
+  }
+  return seg.replace(EXTERNAL_GH_URL_ONLY_RE, (url, _g1, offset: number) => {
+    const prefix = offset === 0 && prevEndedWithBacktick ? " " : "";
+    return `${prefix}\`${url}\``;
+  });
+}
+
+/** CommonMark §6.1 single-line code-span scanner: leaves valid code spans verbatim and neutralizes external GitHub URLs everywhere else. */
+function neutralizeExternalUrlsLine(line: string): string {
+  if (!line.includes("github.com") && !line.includes("GITHUB.COM") && !/github\.com/i.test(line)) return line;
+  let out = "";
+  let segStart = 0;
+  let prevEndedWithBacktick = false;
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    if (line[i] === "`") {
+      // Count preceding backslashes: an odd number escapes the first backtick.
+      let bs = 0;
+      for (let k = i - 1; k >= 0 && line[k] === "\\"; k--) bs++;
+      if (bs % 2 === 1) {
+        i++;
+        continue;
+      }
+      let runEnd = i;
+      while (runEnd < n && line[runEnd] === "`") runEnd++;
+      const runLen = runEnd - i;
+      // Find matching closing run of exact length `runLen` on the same line.
+      let closeStart = -1;
+      let j = runEnd;
+      while (j < n) {
+        if (line[j] === "`") {
+          let cEnd = j;
+          while (cEnd < n && line[cEnd] === "`") cEnd++;
+          if (cEnd - j === runLen) {
+            closeStart = j;
+            break;
+          }
+          j = cEnd;
+        } else {
+          j++;
+        }
+      }
+      if (closeStart >= 0) {
+        if (i > segStart) out += neutralizeExternalUrlsInSegment(line.slice(segStart, i), prevEndedWithBacktick);
+        out += line.slice(i, closeStart + runLen);
+        segStart = closeStart + runLen;
+        prevEndedWithBacktick = true;
+        i = segStart;
+        continue;
+      }
+      i = runEnd;
+      continue;
+    }
+    i++;
+  }
+  if (segStart < n) out += neutralizeExternalUrlsInSegment(line.slice(segStart), prevEndedWithBacktick);
+  return out;
+}
+
 const text = (s: string) =>
   s
     .replace(/@(?=[A-Za-z0-9-])/g, "@\u200b")
     .replace(/\b(?!shrincsnet\/)([A-Za-z0-9][\w.-]*\/[\w.-]+)#(\d+)\b/gi, "$1#\u200b$2")
-    .replace(
-      /(?<!`)\b(https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[^/\s]+\/[^/\s]+\/(?:issues|pull|pulls|discussions|commit|commits)(?:\/[^\s<>)\]`]*)?)/gi,
-      "`$1`",
-    );
+    .split("\n")
+    .map(neutralizeExternalUrlsLine)
+    .join("\n");
+
+const neutralizeTitle = (s: string) =>
+  s
+    .replace(/@(?=[A-Za-z0-9-])/g, "@\u200b")
+    .replace(/\b(?!shrincsnet\/)([A-Za-z0-9][\w.-]*\/[\w.-]+)#(\d+)\b/gi, "$1#\u200b$2")
+    .replace(/\b(https?:\/\/(?:www\.)?github\.)(com\/(?!shrincsnet\/))/gi, "$1\u200b$2");
 
 const kindOf = (b: BugInput): BugKind => b.kind === "feature" ? "feature" : "bug";
 
 export function issueTitle(b: BugInput): string {
   const kind = kindOf(b);
-  return `${kind}: ${b.component}: ${(b.title as string).replace(/^(?:bug|feature):\s*/i, "").trim()}`;
+  const raw = (b.title as string).replace(/^(?:bug|feature):\s*/i, "").trim();
+  return `${kind}: ${b.component}: ${neutralizeTitle(raw)}`;
 }
 
 export function formatBody(b: BugInput, facts: ServerFacts, removed: { field: string; kind: string; count: number }[]): string {
@@ -180,11 +291,45 @@ export function formatBody(b: BugInput, facts: ServerFacts, removed: { field: st
   parts.push("", "### Server record", "| Field | Value |", "|---|---|",
     `| Reported at | ${facts.reported_at} |`, `| Reporter | ${facts.reporter ? `\`${facts.reporter}\`` : "not signed in (filed by hand)"} |`,
     `| Protocol served | ${facts.protocol_version} (\`${facts.protocol_sha256 || "unknown"}\`) |`, `| Release | ${facts.release} |`);
-  for (const r of facts.requests) parts.push(`| \`${r.id}\` | ${r.recorded} |`);
+  // `recorded` quotes audit rows, and some of those hold text the reporter wrote earlier (a profile update).
+  for (const r of facts.requests) parts.push(`| \`${r.id}\` | ${text(r.recorded).replace(/\|/g, "\\|").replace(/\n/g, " ")} |`);
   if (removed.length) parts.push("", `_Redacted before filing: ${removed.map((r) => `${r.count} ${r.kind} in ${r.field}`).join("; ")}._`);
   const labelsNote = kind === "feature" ? "`kind:platform`, `enhancement`" : "`bug`, `reported-via-api`";
   parts.push("", `<sub>Filed with \`report_bug\` / \`POST /api/v1/reports/bug\` (labels ${labelsNote}).</sub>`);
   return parts.join("\n");
+}
+
+// ---- reporter attribution (bug credits) ---------------------------------------------------------------------
+/** The reporter as recorded in `people` (id = GitHub numeric user ID). `login` is null when no valid login is known. */
+export interface Reporter { id: number; login: string | null }
+
+/** Keep `login` only if it has GitHub's login shape; anything else is never linked or written into a marker. */
+export function reporterOf(id: number, login: string | null | undefined): Reporter {
+  return { id, login: login && GITHUB_LOGIN_RE.test(login) ? login : null };
+}
+
+/** The login written into markers and +1 comments: the validated login, or `u<id>`. */
+const markerLogin = (r: Reporter) => r.login ?? `u${r.id}`;
+
+/** First line of a filed issue body. Never an @mention. */
+export function attributionLine(r: Reporter, report: string): string {
+  const who = r.login ? `[\`${r.login}\`](https://github.com/${r.login})` : `\`u${r.id}\``;
+  return `**Reported by:** ${who} (GitHub ID \`${r.id}\`) · report \`${report}\``;
+}
+
+/** Last line of a filed issue body: machine-readable, invisible on GitHub. */
+export function reportMarker(r: Reporter, report: string, kind: BugKind): string {
+  return `<!-- shrincs-report: v1 report=${report} reporter_id=${r.id} login=${markerLogin(r)} kind=${kind} -->`;
+}
+
+/** Last line of a +1 comment. */
+export function plusOneMarker(r: Reporter, report: string): string {
+  return `<!-- shrincs-report-plus-one: v1 report=${report} reporter_id=${r.id} login=${markerLogin(r)} -->`;
+}
+
+/** Wrap a formatted body with the attribution line and the end marker (authenticated path only). */
+export function attributedBody(body: string, r: Reporter, report: string, kind: BugKind): string {
+  return [attributionLine(r, report), "", body, "", reportMarker(r, report, kind)].join("\n");
 }
 
 function serverFacts(ctx: Ctx, b: BugInput, reporter: string | null): ServerFacts {
@@ -232,10 +377,12 @@ function similar(a: string, b: string): boolean {
   return inter / new Set([...ta, ...tb]).size >= 0.8;
 }
 
-export const issueLabels = (component: string, kind: BugKind = "bug") =>
-  kind === "feature"
+export const issueLabels = (component: string, kind: BugKind = "bug", opts?: { trustedReporter?: boolean }) => {
+  const base = kind === "feature"
     ? ["kind:platform", "enhancement", `component:${component}`]
     : ["bug", "reported-via-api", `component:${component}`];
+  return opts?.trustedReporter ? [...base, TRUSTED_REPORTER_LABEL] : base;
+};
 
 // Do not carry provider errors (which may contain credentials) into the response or trace.
 class FilingFailure extends Schema.TaggedError<FilingFailure>()("BugReport.FilingFailure", {
@@ -278,8 +425,8 @@ export function makeBugReportFiler(filer: IssueFiler | undefined, opts: FilingOp
         catch: unavailable,
       });
     }),
-    create: (component: string, title: string, body: string, kind: BugKind = "bug") => {
-      const labels = issueLabels(component, kind);
+    create: (component: string, title: string, body: string, kind: BugKind = "bug", opts?: { trustedReporter?: boolean }) => {
+      const labels = issueLabels(component, kind, opts);
       return filer.createEffect
         ? runEffect(() => filer.createEffect!(title, body, labels))
         : invoke((signal) => filer.create(title, body, labels, signal));
@@ -294,13 +441,102 @@ export function makeBugReportFiler(filer: IssueFiler | undefined, opts: FilingOp
 /** Bug report filing authority and deadline; no implicit write-capable default. */
 export const BugReportFiler = Context.Service<ReturnType<typeof makeBugReportFiler>>("TaskApi.BugReportFiler");
 
-function manualFiling(ctx: Ctx, title: string, component: string, kind: BugKind = "bug") {
+function manualContextText(clean?: BugInput): string {
+  if (!clean) return "";
+  const parts = [
+    Array.isArray(clean.request_ids) && clean.request_ids.length ? `Request IDs: ${clean.request_ids.join(", ")}` : "",
+    clean.lease_id ? `Lease: ${clean.lease_id}` : "",
+    clean.task_id ? `Task: ${clean.task_id}` : "",
+    Array.isArray(clean.urls) && clean.urls.length ? `URLs: ${clean.urls.join(", ")}` : "",
+    clean.endpoint ? `Endpoint: ${clean.endpoint}` : "",
+    clean.http_status ? `HTTP status: ${clean.http_status}` : "",
+    clean.error_body ? `Error body: ${String(clean.error_body)}` : "",
+  ].filter(Boolean);
+  return parts.join("\n");
+}
+
+const MAX_FORM_URL_LENGTH = 3600;
+const MIN_TRUNCATED_FIELD_CHARS = 40;
+
+function openIssuesSearchUrl(repo: string, title: string): string {
+  const safeTitle = title.replace(/[\r\n\0]/g, " ").trim();
+  const q = new URLSearchParams({ q: `is:issue is:open ${safeTitle}` });
+  return `https://github.com/${repo}/issues?${q.toString()}`;
+}
+
+function manualFiling(ctx: Ctx, title: string, component: string, kind: BugKind = "bug", clean?: BugInput) {
   const repo = ctx.config.contentRepo;
   const labels = issueLabels(component, kind);
   const safeTitle = title.replace(/[\r\n\0]/g, " ").trim();
-  const q = new URLSearchParams({ template: "bug.yml", title: safeTitle, labels: labels.join(",") });
-  const formUrl = `https://github.com/${repo}/issues/new?${q.toString()}`;
-  return { form_url: formUrl, labels };
+  const template = kind === "feature" ? "feature.yml" : "bug.yml";
+  const baseUrl = `https://github.com/${repo}/issues/new`;
+  const q = new URLSearchParams({ template, title: safeTitle, labels: labels.join(","), component });
+  const truncated_fields: string[] = [];
+  const trimStr = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const fits = () => baseUrl.length + 1 + q.toString().length <= MAX_FORM_URL_LENGTH;
+  const add = (k: string, raw: unknown, max: number) => {
+    const full = trimStr(raw);
+    if (!full) return;
+    const candidate = full.slice(0, max);
+    q.set(k, candidate);
+    if (fits()) {
+      if (candidate.length < full.length) truncated_fields.push(k);
+      return;
+    }
+    let lo = 0;
+    let hi = candidate.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      q.set(k, candidate.slice(0, mid));
+      if (fits()) lo = mid;
+      else hi = mid - 1;
+    }
+    if (lo >= MIN_TRUNCATED_FIELD_CHARS) {
+      q.set(k, candidate.slice(0, lo));
+    } else {
+      q.delete(k);
+    }
+    truncated_fields.push(k);
+  };
+  if (clean) {
+    const agent = [trimStr(clean.agent_client), trimStr(clean.agent_model)].filter(Boolean).join(", ");
+    const context = manualContextText(clean);
+    if (kind === "feature") {
+      add("protocol_version_seen", clean.protocol_version_seen, 20);
+      add("agent", agent, 210);
+      add("problem", clean.steps ?? clean.actual, 1500);
+      add("suggestion", clean.suggestion, 1500);
+      add("context", context, 800);
+    } else {
+      add("severity", clean.severity, 20);
+      add("frequency", clean.frequency, 20);
+      add("protocol_version_seen", clean.protocol_version_seen, 20);
+      add("agent", agent, 210);
+      add("steps", clean.steps, 1500);
+      add("expected", clean.expected, 1000);
+      add("actual", clean.actual, 1500);
+      add("context", context, 800);
+      add("environment", clean.environment, 500);
+      add("workaround", clean.workaround, 500);
+    }
+  }
+  const manual_selections: Record<string, string> = kind === "feature"
+    ? { component }
+    : {
+        component,
+        ...(trimStr(clean?.severity) ? { severity: trimStr(clean?.severity) } : {}),
+        ...(trimStr(clean?.frequency) ? { frequency: trimStr(clean?.frequency) } : {}),
+      };
+  const notes = [
+    "GitHub Issue Form dropdowns ignore URL query parameters; select the values in manual_selections by hand after opening form_url.",
+  ];
+  if (truncated_fields.length) {
+    notes.push(
+      `Some fields were shortened or omitted from form_url to fit the URL length budget (${truncated_fields.join(", ")}); copy the full text from body instead.`,
+    );
+  }
+  const formUrl = `${baseUrl}?${q.toString()}`;
+  return { form_url: formUrl, labels, manual_selections, truncated_fields, manual_note: notes.join(" ") };
 }
 
 /** Unauthenticated path (MCP without a bearer): validate and format only. Never files. */
@@ -309,10 +545,10 @@ export function previewBug(ctx: Ctx, body: Record<string, unknown>) {
   const kind = kindOf(clean);
   const title = issueTitle(clean);
   const md = formatBody(clean, serverFacts(ctx, clean, null), removed);
-  return { filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", kind, title, body: md, redacted: removed, ...manualFiling(ctx, title, clean.component as string, kind) };
+  return { filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", kind, title, body: md, redacted: removed, ...manualFiling(ctx, title, clean.component as string, kind, clean) };
 }
 
-function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue: string): boolean {
+function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue: string, trustedReporter = false): boolean {
   return tx(ctx.db, () => {
     const counts = runSqlRead(
       ctx.db,
@@ -323,7 +559,7 @@ function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue
         return rows[0]!;
       }),
     );
-    if (Number(counts.n) >= BUG_LIMITS.plusOnePerPersonPerDay || Number(counts.same)) return false;
+    if ((!trustedReporter && Number(counts.n) >= BUG_LIMITS.plusOnePerPersonPerDay) || Number(counts.same)) return false;
     runSqlSync(
       ctx.db,
       Effect.gen(function* () {
@@ -335,12 +571,13 @@ function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue
   });
 }
 
-function plusOneBody(login: string, clean: BugInput): string {
+export function plusOneBody(reporter: Reporter, report: string, clean: BugInput): string {
   const summaryLabel = clean.actual ? "**Actual:** " : "**Suggestion:** ";
   const summaryText = ((clean.actual ?? clean.suggestion ?? clean.steps ?? "") as string).slice(0, 800);
-  const details = [`+1 from \`${login}\` (${clean.severity}, ${clean.frequency ?? "frequency unknown"}).`, "", summaryLabel + text(summaryText)];
+  const details = [`+1 from \`${markerLogin(reporter)}\` (GitHub ID \`${reporter.id}\`) (${clean.severity}, ${clean.frequency ?? "frequency unknown"}).`, "", summaryLabel + text(summaryText)];
   if (clean.request_ids) details.push(`**Request IDs:** ${(clean.request_ids as string[]).join(", ")}`);
   if (clean.agent_model) details.push(`**Model:** ${text(clean.agent_model as string)}`);
+  details.push("", plusOneMarker(reporter, report));
   return details.join("\n");
 }
 
@@ -370,27 +607,30 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
   if (personRow?.suspended_reason) {
     return yield* Effect.fail(new ApiError("not-eligible", "suspended"));
   }
-  const login = personRow?.login || `u${person}`;
+  // A missing row never yields a linked `u<id>` login: that name could belong to someone else on GitHub.
+  const reporter = reporterOf(person, personRow?.login);
   const d = utcDay(ctx.now());
-  let releaseNewIssue = (): void => {};
-  return yield* Effect.gen(function* () {
+  const trustedReporter = Boolean(activeTrustedReporter(ctx.governance, person, d));
+  return yield* Effect.scoped(Effect.gen(function* () {
     const kind = kindOf(clean);
     const title = issueTitle(clean);
-    const md = formatBody(clean, serverFacts(ctx, clean, login), removed);
-    const component = clean.component as string;
     const id = `BUG-${randomToken(8)}`;
+    const md = attributedBody(formatBody(clean, serverFacts(ctx, clean, markerLogin(reporter)), removed), reporter, id, kind);
+    const component = clean.component as string;
     const issues = yield* BugReportFiler;
     const limit = tx(ctx.db, () => {
-      const counts = runSqlRead(
-        ctx.db,
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const rows = yield* sql<{ mine: number }>`SELECT COUNT(*) AS mine
-            FROM bug_reports WHERE reporter = ${person} AND day = ${d} AND outcome IN ('filed','manual','pending')`;
-          return rows[0]!;
-        }),
-      );
-      if (Number(counts.mine) >= BUG_LIMITS.perPersonPerDay) return "bug-reports-per-person-per-day";
+      if (!trustedReporter) {
+        const counts = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ mine: number }>`SELECT COUNT(*) AS mine
+              FROM bug_reports WHERE reporter = ${person} AND day = ${d} AND outcome IN ('filed','manual','pending')`;
+            return rows[0]!;
+          }),
+        );
+        if (Number(counts.mine) >= BUG_LIMITS.perPersonPerDay) return "bug-reports-per-person-per-day";
+      }
       const severity = clean.severity as string;
       const at = iso(ctx.now());
       runSqlSync(
@@ -409,39 +649,41 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
      * never refused by this limit, so a problem many people hit at once can still be reported after the day's
      * new-issue slots are used.
      */
-    const reserveNewIssue = (): boolean => tx(ctx.db, () => {
-      const byDay = newIssuesByDay(ctx.db);
-      const committed = Number(runSqlRead(
-        ctx.db,
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n
-            FROM bug_reports WHERE day = ${d} AND outcome IN ('filed','manual')`;
-          return rows[0]?.n ?? 0;
-        }),
-      ));
-      const active = byDay.get(d) ?? 0;
-      if (committed + active >= BUG_LIMITS.globalPerDay) {
-        runSqlSync(
+    const reserveNewIssue = Effect.acquireRelease(
+      Effect.sync(() => tx(ctx.db, () => {
+        const byDay = newIssuesByDay(ctx.db);
+        const committed = Number(runSqlRead(
           ctx.db,
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
-            yield* sql`DELETE FROM bug_reports WHERE id = ${id} AND outcome = 'pending'`;
+            const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n
+              FROM bug_reports WHERE day = ${d} AND outcome IN ('filed','manual')`;
+            return rows[0]?.n ?? 0;
           }),
-        );
-        return false;
-      }
-      byDay.set(d, active + 1);
-      let released = false;
-      releaseNewIssue = () => {
-        if (released) return;
-        released = true;
-        const next = (byDay.get(d) ?? 1) - 1;
-        if (next > 0) byDay.set(d, next);
-        else byDay.delete(d);
-      };
-      return true;
-    });
+        ));
+        const active = byDay.get(d) ?? 0;
+        if (committed + active >= BUG_LIMITS.globalPerDay) {
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`DELETE FROM bug_reports WHERE id = ${id} AND outcome = 'pending'`;
+            }),
+          );
+          return false;
+        }
+        byDay.set(d, active + 1);
+        return true;
+      })),
+      (reserved) => reserved
+        ? Effect.sync(() => {
+            const byDay = newIssuesByDay(ctx.db);
+            const next = (byDay.get(d) ?? 1) - 1;
+            if (next > 0) byDay.set(d, next);
+            else byDay.delete(d);
+          })
+        : Effect.void,
+    );
     const record = (outcome: "manual" | "filed" | "plus-one", issue: string | null) => tx(ctx.db, () => {
       const now = iso(ctx.now());
       const updated = runSqlSync(
@@ -454,25 +696,29 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       if (!Number(updated.changes)) throw new Error("Bug report reservation missing");
       appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { kind, component, severity: clean.severity, issue, redacted: removed.length } });
     });
-    const manual = (reason: string, operator_step: string) => {
+    const manual = (reason: string, operator_step: string, extra: Record<string, unknown> = {}) => {
       record("manual", null);
-      return { report: id, filed: false, reason, operator_step, title, body: md, redacted: removed, ...manualFiling(ctx, title, component, kind) };
+      return { report: id, filed: false, reason, operator_step, ...extra, title, body: md, redacted: removed, ...manualFiling(ctx, title, component, kind, clean) };
     };
     switch (issues.status) {
       case "disabled": return manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand");
       case "unconfigured": return manual("issue-filer-unconfigured", "no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); file this report by hand");
     }
 
+    let writeDispatched = false;
     const dispatch = Effect.gen(function* () {
       const match = yield* issues.findDuplicate(component, title, kind);
       if (!match) {
-        const reserved = yield* Effect.try({ try: reserveNewIssue, catch: unavailable });
+        const reserved = yield* reserveNewIssue;
         if (!reserved) return yield* Effect.fail(new FilingFailure({ reason: "bug-reports-global-per-day" }));
-        const issue = yield* issues.create(component, title, md, kind);
+        writeDispatched = true;
+        const issue = yield* issues.create(component, title, md, kind, { trustedReporter });
         return { outcome: "filed" as const, issue };
       }
-      const allowed = yield* Effect.try({ try: () => reserveComment(ctx, id, person, d, match.url), catch: unavailable });
-      const comment = allowed ? (yield* issues.comment(match.number, plusOneBody(login, clean))).url : null;
+      const allowed = yield* Effect.sync(() => reserveComment(ctx, id, person, d, match.url, trustedReporter));
+      if (!allowed) return { outcome: "plus-one" as const, issue: match, comment: null };
+      writeDispatched = true;
+      const comment = (yield* issues.comment(match.number, plusOneBody(reporter, id, clean))).url;
       return { outcome: "plus-one" as const, issue: match, comment };
     });
 
@@ -485,9 +731,18 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       const { reason } = result.failure;
       // Nothing was filed and nothing is recorded: the caller gets the same 429 as before and can retry tomorrow.
       if (reason === "bug-reports-global-per-day") return yield* Effect.fail(new ApiError("rate-limited", reason, 3600));
-      return reason === "github-app-lacks-issues-write"
-        ? manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`)
-        : manual(reason, "the reporter broker or GitHub did not answer; file this report by hand");
+      if (reason === "github-app-lacks-issues-write") {
+        return manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`);
+      }
+      if (writeDispatched) {
+        const check_url = openIssuesSearchUrl(ctx.config.contentRepo, title);
+        return manual(
+          reason,
+          `the bot request to GitHub was dispatched before failing or timing out and may have already succeeded; check ${check_url} before filing by hand to avoid duplicates`,
+          { outcome_uncertain: true, check_url },
+        );
+      }
+      return manual(reason, "the reporter broker or GitHub did not answer; file this report by hand");
     }
     const { outcome, issue } = result.success;
     // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.
@@ -499,8 +754,20 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       return { report: id, filed: true, issue_url: issue.url, issue_number: issue.number, title, redacted: removed };
     }
     const { comment } = result.success;
-    return { report: id, filed: false, duplicate_of: issue.url, issue_number: issue.number, comment_url: comment, comment_skipped: comment ? null : "rate-limited: one +1 per issue per day, at most 10 a day", redacted: removed };
-  }).pipe(Effect.ensuring(Effect.sync(() => releaseNewIssue())));
+    return {
+      report: id,
+      filed: false,
+      duplicate_of: issue.url,
+      issue_number: issue.number,
+      comment_url: comment,
+      comment_skipped: comment
+        ? null
+        : trustedReporter
+          ? "rate-limited: one +1 per issue per day"
+          : `rate-limited: one +1 per issue per day, at most ${BUG_LIMITS.plusOnePerPersonPerDay} a day`,
+      redacted: removed,
+    };
+  }));
 }, Effect.uninterruptible);
 
 function provideBugReportFiler(filer: IssueFiler | undefined, opts: FilingOptions) {

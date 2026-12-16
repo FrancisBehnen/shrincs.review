@@ -45,7 +45,7 @@ a Promise or a lazy Effect from a transaction callback.
 | `CONTENT_ROOT` | no | Repo checkout (default: repo root; needs `config/project.json`, `policy/`) |
 | `CONTENT_SYNC` | no | Sync content from `main` by default; set `0` to disable |
 | `CONTENT_SYNC_INTERVAL_SECONDS` | no | Poll interval in seconds (default `150`, minimum `30`) |
-| `CONTENT_SYNC_MIN_GAP_SECONDS` | no | Minimum seconds between sync starts (default `25`; `0` disables the gap, negative values count as `0`) |
+| `CONTENT_SYNC_MIN_GAP_SECONDS` | no | Least seconds from the end of one sync run to the start of the next (default `120`; `0` disables the gap, negative values count as `0`) |
 | `DATABASE_PATH` | no | SQLite file (default `api/data/api.sqlite`) |
 | `EXPORT_DIR` | no | Where `api-manifest.json` + segments are written |
 | `SITE_ORIGIN`, `API_BASE`, `CONTENT_REPO`, `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY`, `PORT`, `HOST` | no | Overrides |
@@ -84,7 +84,7 @@ route-not-found. The operator runs the same actions on the API host over AWS SSM
 `sudo shrincs-admin control <action> --reason "<why>" [key=value ...]` and reads the listing with
 `sudo shrincs-admin controls` (`infra/host/shrincs-admin.sh`, which runs `app/hostctl.js control|controls`; operator_audit
 actor `operator:ssm`). Actions
-(`pause|resume|mode|cap|suspend|flag-cluster|redact|reimport|throughput|implementer-reserve|verify-fixed|question-review`, each with `reason`;
+(`pause|resume|mode|cap|suspend|flag-cluster|redact|reimport|throughput|clear-lease-penalty|implementer-reserve|verify-fixed|question-review`, each with `reason`;
 `verify-fixed` and `question-review` on the operator path also take `maintainer=<person id>`;
 `question-review` (ADR 0041) takes `decisions=[{"id":"ASK-...","decision":"approve"},{"id":"ASK-...","decision":"reject","reason":"spam"}]`
 and is also served to a maintainer's fresh browser session at `POST /admin/questions/review`;

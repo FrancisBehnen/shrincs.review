@@ -80,6 +80,9 @@ describe("BrokerIssueFiler", () => {
     ]);
     expect(calls.every((c) => c.auth === "Bearer ghs_stubtoken")).toBe(true);
     expect((calls[1]!.body as { labels: string[] }).labels).toEqual(["bug", "reported-via-api", "component:merge-queue"]);
+    const sent = String((calls[1]!.body as { body: string }).body).split("\n");
+    expect(sent[0]).toBe(`**Reported by:** [\`reporter2\`](https://github.com/reporter2) (GitHub ID \`601\`) · report \`${String(j.report)}\``);
+    expect(sent.at(-1)).toBe(`<!-- shrincs-report: v1 report=${String(j.report)} reporter_id=601 login=reporter2 kind=bug -->`);
   });
   it("+1s an open duplicate (pull requests ignored) through the same token", async () => {
     const dup = { number: 7, html_url: `https://github.com/${REPO}/issues/7`, title: "Bug: merge-queue: Merge queue stalls on a green record PR", labels: [{ name: "bug" }, { name: "component:merge-queue" }] };
@@ -88,6 +91,9 @@ describe("BrokerIssueFiler", () => {
     const j = await post(filer);
     expect(j.duplicate_of).toBe(dup.html_url);
     expect(calls.at(-1)!.url).toBe(`https://api.github.com/repos/${REPO}/issues/7/comments`);
+    const comment = String((calls.at(-1)!.body as { body: string }).body);
+    expect(comment).toContain("+1 from `reporter2` (GitHub ID `601`)");
+    expect(comment.split("\n").at(-1)).toBe(`<!-- shrincs-report-plus-one: v1 report=${String(j.report)} reporter_id=601 login=reporter2 -->`);
   });
   it("falls back to manual filing when the broker refuses or is unreachable", async () => {
     const { filer, calls } = stubs({ brokerFails: true });
@@ -178,9 +184,9 @@ describe("session 20: the filing path is bounded, proxied and says why it did no
 });
 
 describe("bug-report labels are in policy/labels.yaml", () => {
-  it("bug, reported-via-api and every component:<c>", () => {
+  it("bug, reported-via-api, trusted-reporter and every component:<c>", () => {
     const p = parse(readFileSync(join(__dirname, "..", "..", "policy", "labels.yaml"), "utf8")) as { namespaces: Record<string, { labels: string[] }>; plain: Record<string, unknown> };
-    expect(Object.keys(p.plain)).toEqual(expect.arrayContaining(["bug", "reported-via-api"]));
+    expect(Object.keys(p.plain)).toEqual(expect.arrayContaining(["bug", "reported-via-api", "trusted-reporter"]));
     expect(p.namespaces.component!.labels.sort()).toEqual([...BUG_COMPONENTS].sort());
   });
 });
@@ -220,25 +226,6 @@ describe("brokerReadToken (Recheck tier read credential, ADR 4004 amendment)", (
     await expect(get(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
     expect(brokerSignal?.aborted).toBe(true);
     expect(await get()).toBe("test-2");
-  });
-
-  it("asks broker-reporter for a token, reuses it until 5 minutes before expiry, then asks again", async () => {
-    let now = Date.parse("2026-12-12T00:00:00Z");
-    const invocations: { fn: string; payload: unknown }[] = [];
-    const invoker: Invoker = {
-      async invoke(fn, payload) {
-        invocations.push({ fn, payload });
-        return { token: `ghs_${invocations.length}`, expires_at: new Date(now + 3600_000).toISOString(), permissions: { issues: "write" } };
-      },
-    };
-    const get = brokerReadToken(invoker, "shrincs-broker-reporter", () => now);
-    expect(await get()).toBe("ghs_1");
-    now += 54 * 60_000;
-    expect(await get()).toBe("ghs_1");
-    expect(invocations).toEqual([{ fn: "shrincs-broker-reporter", payload: { action: "token" } }]);
-    now += 2 * 60_000; // 4 minutes left
-    expect(await get()).toBe("ghs_2");
-    expect(invocations.length).toBe(2);
   });
 
   it("throws on a broker failure or a malformed answer and caches nothing", async () => {

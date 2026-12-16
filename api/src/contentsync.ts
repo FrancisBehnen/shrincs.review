@@ -3,14 +3,14 @@
 // repo at the pushed (or latest main) commit into a versioned directory outside the release, verifies it, imports
 // it, and only then swaps `current` atomically. Any failure keeps the last good content and is audited and logged
 // with the stable marker "ALERT content-sync-failed". Reads only: GitHub's commits, compare and tarball endpoints.
-import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { open, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { writeFile, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { loadPolicy, loadRepoAsync, type RepoContent } from "@shrincs/checker";
+import { loadPolicy, type RepoContent } from "@shrincs/checker";
 import { Cause, Clock, Effect, Exit, Fiber, Latch, Schema, Stream } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import { appendAudit } from "./audit.ts";
+import { ContentSyncRuntime } from "./contentsync-runtime.ts";
 import type { Ctx } from "./context.ts";
 import { tx } from "./db.ts";
 import { importRepo, type ImportResult } from "./tasks.ts";
@@ -19,6 +19,15 @@ import { iso } from "./util.ts";
 const CommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/));
 const isCommitSha = Schema.is(CommitSha);
 const KEEP = 3;
+
+/**
+ * Resident set and JS heap in MiB. Logged at each step of an import, to show whether the API's memory is held by the
+ * JS heap or natively, and which step adds it (2026-12-15: 11.6 GB at rest, peaks of 23.9 GB, OOM kills on 12-14).
+ */
+const memoryMiB = Effect.sync(() => {
+  const m = process.memoryUsage();
+  return { rss: Math.round(m.rss / 2 ** 20), heap: Math.round(m.heapUsed / 2 ** 20) };
+});
 
 export interface CommitInfo {
   sha: string;
@@ -111,6 +120,9 @@ function formatFetchError(error: unknown): string {
   return "request failed";
 }
 
+/** A `GitHubContentFetcher` error: a request path of commit IDs and a `formatFetchError` message, nothing foreign. */
+const SAFE_FETCH_DETAIL = /^(?:commits\/(?:main|[0-9a-f]{40})|compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|tarball\/[0-9a-f]{40}): (?:request timed out|request failed|aborted|invalid response(?: body or JSON)?|HTTP \d{3}|no sha or invalid commit metadata|GitHub read credential unavailable|tarball file close failed|Transport error(?:: (?:[A-Z_]+|connection refused|DNS lookup failed|TLS failure))?)$/;
+
 const writeTarballChunk = Effect.fnUntraced(function* (file: FileHandle, chunk: Uint8Array) {
   for (let offset = 0; offset < chunk.byteLength; ) {
     // A started write cannot be cancelled. Join it before close, but allow interruption between writes.
@@ -145,6 +157,7 @@ export class GitHubContentFetcher implements ContentFetcher {
     private readonly token: ContentReadCredential | null = null,
     private readonly timeoutMs = 30_000,
     private readonly fetchFn?: typeof fetch,
+    private readonly runtime: ContentSyncRuntime.Interface = ContentSyncRuntime.live,
   ) {}
 
   private getEffect<A>(
@@ -258,10 +271,11 @@ export class GitHubContentFetcher implements ContentFetcher {
   }
 
   tarballToFileEffect(sha: string, dest: string): Effect.Effect<void, Error> {
+    const openFile = this.runtime.open;
     return this.getEffect(`tarball/${sha}`, HttpClientResponse.matchStatus({
       "2xx": (res) =>
         Effect.acquireUseRelease(
-          Effect.tryPromise({ try: () => open(dest, "w"), catch: () => new Error("tarball file open failed") }),
+          Effect.tryPromise({ try: () => openFile(dest, "w"), catch: () => new Error("tarball file open failed") }),
           (file) => Stream.runForEach(res.stream, (chunk) => writeTarballChunk(file, chunk)),
           // Close can surface delayed I/O errors. Fail a completed download, but never replace a prior failure.
           (file, exit) => Effect.tryPromise({ try: () => file.close(), catch: () => new TarballCloseError() }).pipe(
@@ -314,9 +328,10 @@ export interface ContentSyncOptions {
   stateDir: string;
   fetcher: ContentFetcher;
   log?: (line: string) => void;
-  /** Least time between the starts of two runs; triggers inside it collapse into one later run. Absent or 0: no limit. */
+  /** Least time from the end of one run to the start of the next; triggers inside it collapse into one later run. Absent or 0: no limit. */
   minGapMs?: number;
   clock?: Clock.Clock;
+  runtime?: ContentSyncRuntime.Interface;
 }
 
 const decodeRelease = Schema.decodeSync(Schema.fromJsonString(Schema.Struct({
@@ -377,9 +392,9 @@ export function bootContentRoot(releaseRoot: string, stateDir: string): { root: 
   return { root: releaseRoot, source: "release", sha: rel.sha ?? null, date: rel.date ?? null };
 }
 
-function runTarExtract(file: string, out: string) {
+function runTarExtract(file: string, out: string, spawnFn: ContentSyncRuntime.Interface["spawn"]) {
   return Effect.callback<void, Error>((resume) => {
-    const child = spawn("tar", ["-xzf", file, "-C", out, "--no-same-owner", "--no-same-permissions"], { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawnFn("tar", ["-xzf", file, "-C", out, "--no-same-owner", "--no-same-permissions"], { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { if (stderr.length < 500) stderr += chunk; });
@@ -400,11 +415,12 @@ export class ContentSync {
   private running: Promise<SyncOutcome> | null = null;
   private readonly fetchIdle = Latch.makeUnsafe(true);
   private queued: string | undefined | null = null; // null: nothing queued; undefined: "latest"
-  /** When the last run started (wall clock), and the timer of a run held back by `minGapMs`. */
-  private lastStart = -Infinity;
+  /** When the last run ended (wall clock), and the timer of a run held back by `minGapMs`. */
+  private lastEnd = -Infinity;
   private timer: Fiber.Fiber<void> | null = null;
   private readonly shutdown = new AbortController();
   private readonly clock: Clock.Clock;
+  private readonly runtime: ContentSyncRuntime.Interface;
   private readonly log: (line: string) => void;
   /** Commit the API's content is at (release commit at boot, then each synced commit). */
   currentSha: string | null;
@@ -422,6 +438,7 @@ export class ContentSync {
       }
     };
     this.clock = opts.clock ?? Effect.runSync(Clock.Clock);
+    this.runtime = opts.runtime ?? ContentSyncRuntime.live;
     this.currentSha = boot.sha ?? null;
     this.currentDate = boot.date ?? null;
   }
@@ -433,7 +450,7 @@ export class ContentSync {
       this.queued = sha;
     } else if (!this.timer) {
       const gap = this.opts.minGapMs ?? 0;
-      const delay = gap > 0 ? this.lastStart + gap - this.clock.currentTimeMillisUnsafe() : 0;
+      const delay = gap > 0 ? this.lastEnd + gap - this.clock.currentTimeMillisUnsafe() : 0;
       if (delay <= 0) {
         void this.sync(sha);
       } else {
@@ -507,13 +524,13 @@ export class ContentSync {
     if (this.running) return this.running;
     const { signal } = this.shutdown;
     if (signal.aborted) return Promise.resolve({ status: "failed", sha: sha ?? null, error: "content sync closed" });
-    this.lastStart = this.clock.currentTimeMillisUnsafe();
+    const startedAt = this.clock.currentTimeMillisUnsafe();
     // Publish the shared promise before calling any injected fetcher (it may trigger another sync).
     this.running = Promise.resolve().then(async (): Promise<SyncOutcome> => {
       // close() may have run since publication. A pre-aborted runtime can still evaluate a
       // synchronous prefix, so do not enter it (or call any injected fetcher) in that case.
       const exit = signal.aborted ? undefined : await Effect.runPromiseExit(
-        this.attempt(sha).pipe(Effect.provideService(Clock.Clock, this.clock)),
+        this.attempt(startedAt, sha).pipe(Effect.provideService(Clock.Clock, this.clock)),
         { signal },
       );
       const result: SyncOutcome = !exit || signal.aborted ? { status: "failed", sha: sha ?? null, error: "content sync cancelled" }
@@ -524,6 +541,7 @@ export class ContentSync {
       return result;
     }).finally(() => {
       this.running = null;
+      this.lastEnd = this.clock.currentTimeMillisUnsafe();
       if (this.queued !== null) {
         const next = this.queued;
         this.queued = null;
@@ -533,7 +551,7 @@ export class ContentSync {
     return this.running;
   }
 
-  private attempt(sha?: string): Effect.Effect<SyncOutcome> {
+  private attempt(startedAt: number, sha?: string): Effect.Effect<SyncOutcome> {
     const { fetcher } = this.opts;
     let candidate = sha;
     let stage: "commit" | "compare" | "verify" | "publish" = "commit";
@@ -574,10 +592,16 @@ export class ContentSync {
         return { status: "older", sha: target.sha, current: this.currentSha ?? "" };
       }
       stage = "verify";
+      const before = yield* memoryMiB;
       const { dir, policy, repo } = yield* this.fetchVerified(target.sha);
+      const loaded = yield* memoryMiB;
       stage = "publish";
       const result = yield* Effect.try(() => this.importAndSwap(dir, target, policy, repo));
-      this.log(JSON.stringify({ msg: "content-sync.imported", sha: target.sha, ...result }));
+      const imported = yield* memoryMiB;
+      const durationMs = (yield* Clock.currentTimeMillis) - startedAt;
+      this.log(JSON.stringify({
+        msg: "content-sync.imported", sha: target.sha, duration_ms: durationMs, memory_mib: { before, loaded, imported }, ...result,
+      }));
       // Keep cleanup inside the single-flight run so a new import cannot reuse a directory being removed.
       yield* Effect.tryPromise(() => this.prune()).pipe(
         Effect.uninterruptible,
@@ -598,18 +622,20 @@ export class ContentSync {
       } catch {
         // A foreign error can throw on property access. The stage is always available.
       }
-      this.log(`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage, reason })}`);
-      try {
-        appendAudit(this.ctx.db, { at: iso(this.ctx.now()), actor: "system:content-sync", op: "content.sync", object: isCommitSha(candidate) ? candidate : "main", new_state: "failed", reason, request_id: "content-sync", data: { kept: this.currentSha } });
-      } catch {
-        // The audit is best effort.
-      }
-      // Keep the legacy caller detail separate from both diagnostic sinks.
       let error = reason;
       try {
         error = String(cause instanceof Error ? cause.message : cause).slice(0, 500);
       } catch {
         // Keep the safe fallback for throwing message getters or coercion.
+      }
+      // The caller detail can hold any foreign message; only the GitHub fetcher's fixed messages reach the
+      // diagnostic sinks (2026-12-15: every ALERT said "commit failed" and hid the cause).
+      const detail = SAFE_FETCH_DETAIL.test(error) ? error : undefined;
+      this.log(`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage, reason, detail })}`);
+      try {
+        appendAudit(this.ctx.db, { at: iso(this.ctx.now()), actor: "system:content-sync", op: "content.sync", object: isCommitSha(candidate) ? candidate : "main", new_state: "failed", reason, request_id: "content-sync", data: { kept: this.currentSha, ...(detail && { detail }) } });
+      } catch {
+        // The audit is best effort.
       }
       return { status: "failed", sha: candidate ?? null, error };
     })));
@@ -626,11 +652,11 @@ export class ContentSync {
       const pid = Number(match[1]);
       if (pid === process.pid || pid > 0x7fffffff) continue;
       try {
-        process.kill(pid, 0); // Probe only. A live or reused PID still owns its workspace.
+        this.runtime.probePid(pid); // Probe only. A live or reused PID still owns its workspace.
       } catch (error) {
         // EPERM and other failures cannot establish that the owner exited.
         if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) continue;
-        await rm(join(stateDir, entry.name), { recursive: true, force: true })
+        await this.runtime.rm(join(stateDir, entry.name), { recursive: true, force: true })
           .catch(() => this.log(JSON.stringify({ msg: "content-sync.cleanup_failed" })));
       }
     }
@@ -647,7 +673,7 @@ export class ContentSync {
     if (this.boot.validateProject) yield* this.boot.validateProject(root);
     const policy = yield* Effect.try(() => loadPolicy(root));
     // The reader has no abort API. Join it on both paths, then allow interruption before publication.
-    const repo = yield* Effect.uninterruptible(Effect.tryPromise(() => loadRepoAsync(root)));
+    const repo = yield* Effect.uninterruptible(Effect.tryPromise(() => this.runtime.loadRepoAsync(root, undefined, undefined, this.ctx.recordCache)));
     if (!cached) {
       yield* Effect.try(() => renameSync(root, final));
       repo.root = final;
@@ -660,7 +686,7 @@ export class ContentSync {
     let writing = false;
     let released = false;
     const removeWorkspace = async (path: string) => {
-      try { await rm(path, { recursive: true, force: true }); }
+      try { await this.runtime.rm(path, { recursive: true, force: true }); }
       catch { this.log(JSON.stringify({ msg: "content-sync.cleanup_failed" })); }
     };
     const tmp = yield* Effect.acquireRelease(
@@ -696,7 +722,7 @@ export class ContentSync {
       yield* Effect.uninterruptible(Effect.tryPromise(() => writeFile(file, tgz)));
     }
     yield* Effect.try(() => mkdirSync(out));
-    yield* runTarExtract(file, out);
+    yield* runTarExtract(file, out, this.runtime.spawn);
     return yield* Effect.try(() => {
       const tops = readdirSync(out);
       if (tops.length !== 1 || !lstatSync(join(out, tops[0] as string)).isDirectory()) throw new Error(`tarball must have one top directory, got ${tops.length}`);
@@ -779,7 +805,7 @@ export class ContentSync {
       .map((d) => ({ d, t: lstatSync(join(stateDir, d)).mtimeMs })).sort((a, b) => b.t - a.t);
     for (const { d } of dirs.slice(KEEP - 1)) {
       if (resolve(stateDir, d) !== resolve(this.ctx.repoRoot)) {
-        await rm(join(stateDir, d), { recursive: true, force: true }).catch(() => {});
+        await this.runtime.rm(join(stateDir, d), { recursive: true, force: true }).catch(() => {});
       }
     }
   }

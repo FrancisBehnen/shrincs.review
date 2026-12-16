@@ -8,6 +8,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -15,7 +17,7 @@ import type { Batch } from "../src/batch.ts";
 import type { GqlPull } from "../src/candidates.ts";
 import type { CheckOutcome } from "../src/checks.ts";
 import { TrainGit } from "../src/git.ts";
-import { TrainGitHub, type RateLimit } from "../src/github.ts";
+import { GitHubHttpError, TrainGitHub, type GitHubError, type RateLimit } from "../src/github.ts";
 import {
   CheckRunner,
   StateSink,
@@ -115,10 +117,12 @@ function fakeGitHubLayer(
           for (const p of pulls()) if (query.includes(`p${p.number}: pullRequest`)) repo[`p${p.number}`] = { ...p, state: "OPEN" };
           return { repository: repo } as T;
         }),
-      rest: <T>(path: string) =>
-        Effect.sync(() => {
+      rest: <T>(path: string, restOpts?: { method?: string; body?: unknown }) =>
+        Effect.suspend(() => {
           if (!opts.rest) throw new Error(`unexpected rest call: ${path}`);
-          return opts.rest(path) as T;
+          // An answer that is an Effect is the outcome itself (a typed GitHub failure in a test).
+          const out = (opts.rest as (p: string, o?: { method?: string; body?: unknown }) => unknown)(path, restOpts);
+          return (Effect.isEffect(out) ? out : Effect.succeed(out)) as Effect.Effect<T, GitHubError>;
         }),
       gitEnv: () => Effect.succeed({}),
       stats: () => Effect.succeed({ spent: 0, lastRate: opts.lastRate, rateLimitWaits: 0, restCalls: 0 }),
@@ -356,9 +360,9 @@ describe("Train.cycle (ADR 5098)", () => {
     const checksLayer = Layer.succeed(
       CheckRunner,
       CheckRunner.of({
-        run: () => Effect.sync(() => {
+        run: (batch: Batch) => Effect.sync(() => {
           calls++;
-          return calls === 1
+          return batch.entries.some((e) => e.number === 2)
             ? { ok: false, steps: [{ name: "validate" as const, ok: false, code: 1, ms: 1, tail: "error reviews/REV-000002.md: bad front matter; cite REV-000001\nflag  reviews/REV-000003.md: a warning" }] }
             : passOutcome;
         }),
@@ -372,7 +376,7 @@ describe("Train.cycle (ADR 5098)", () => {
         return yield* t.cycle();
       }).pipe(Effect.provide(layer)),
     );
-    expect(calls).toBe(2);
+    expect(calls).toBe(3); // the batch, PR 2 alone, the batch without it
     expect(r.batch?.dropped).toEqual([{ number: 2, reason: "checks-failed", detail: "bad front matter; cite REV-000001" }]);
     expect(r.batch?.failures).toEqual(["validate: error reviews/REV-000002.md: bad front matter; cite REV-000001"]);
     expect(r.pushed).toMatchObject({ prs: [1, 3] });
@@ -401,6 +405,51 @@ describe("Train.cycle (ADR 5098)", () => {
     writeFileSync(parkFile, JSON.stringify(rows.map((r) => (r.n === 1 ? { ...r, why: "checks-failed" } : r))));
     const r = await run(makeTrainLayer(cfg("live", { parkFile }), fakeGitHubLayer(() => [pull(1), pull(2)])));
     expect(r.pushed?.prs).toEqual([1]);
+  });
+
+  it("a PR whose ref GitHub does not serve is left out, and the rest is pushed", async () => {
+    setup([1, 2, 3, 4]);
+    for (const p of [2, 4]) g(remote, "update-ref", "-d", `refs/pull/${p}/head`);
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)])))),
+    );
+    expect(r.pushed?.prs).toEqual([1, 3]);
+    expect(r.batch?.dropped).toEqual([{ number: 2, reason: "head-missing" }, { number: 4, reason: "head-missing" }]);
+  });
+
+  it("offers a PR the checks refused again after an hour, behind the PRs not tried yet", async () => {
+    setup([1, 2]);
+    let refuse = true;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () => Effect.sync(() => (refuse ? { ok: false, steps: [{ name: "validate" as const, ok: false, code: 1, ms: 1, tail: "error reviews/REV-000001.md: bad" }] } : passOutcome)),
+      }),
+    );
+    const prs = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.now());
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        refuse = false;
+        yield* TestClock.adjust(Duration.minutes(61));
+        const second = yield* t.cycle();
+        const third = yield* t.cycle();
+        return [first.pushed?.prs, second.pushed?.prs, third.pushed?.prs];
+      }).pipe(
+        Effect.provide(
+          makeTrainLayer(cfg("live", { maxBatch: 1 }), fakeGitHubLayer(() => [pull(1), pull(2)]), { checks: checksLayer }).pipe(
+            Layer.merge(TestClock.layer()),
+          ),
+        ),
+      ),
+    );
+    expect(prs).toEqual([undefined, [2], [1]]);
   });
 
   it("never pushes a head that moved after the batch was built", async () => {
@@ -672,6 +721,45 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(r.candidates).toBe(0);
   });
 
+  it("remembers when the last complete scan started, but not a held cycle's or a scan cut short by the budget floor", async () => {
+    setup([1]);
+    const startMs = Date.parse("2026-12-15T12:00:00Z");
+    let rate: RateLimit | undefined;
+    let morePages = false;
+    const ghLayer = fakeGitHubLayer(() => [pull(1)], {
+      get lastRate() {
+        return rate;
+      },
+      graphql: (query) =>
+        query.includes("pullRequests(states: OPEN")
+          ? { repository: { pullRequests: { pageInfo: { hasNextPage: morePages, endCursor: "c" }, nodes: [pull(1)] } } }
+          : { repository: { mergeQueue: null } },
+    });
+    const layer = makeTrainLayer(cfg("dry-run", { minGraphqlRemaining: 3000 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+    const seen = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const seen: number[] = [yield* t.lastScanAt()];
+        yield* TestClock.setTime(startMs);
+        rate = { cost: 1, remaining: 2000, resetAt: "2999-01-01T00:00:00Z" };
+        yield* t.cycle(); // held: no scan
+        seen.push(yield* t.lastScanAt());
+        rate = { cost: 1, remaining: 2000, resetAt: "2000-01-01T00:00:00Z" };
+        morePages = true;
+        yield* t.cycle(); // the scan stops at the floor after one page
+        seen.push(yield* t.lastScanAt());
+        rate = undefined;
+        morePages = false;
+        yield* TestClock.setTime(startMs + 60_000);
+        yield* t.cycle();
+        seen.push(yield* t.lastScanAt());
+        return seen;
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(seen).toEqual([0, 0, 0, startMs + 60_000]);
+  });
+
   it("refuses live mode without the hygiene verdict", async () => {
     setup([]);
     const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => []), { verdict: null });
@@ -688,5 +776,150 @@ describe("Train.cycle (ADR 5098)", () => {
         expect(err.success).toMatchObject({ _tag: "Train.ConfigError" });
       }
     }
+  });
+
+  it("does not drop or close a PR that a batch failure names but that passes alone (another PR caused the clash)", async () => {
+    setup([1, 2]);
+    const restCalls: string[] = [];
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2)], {
+      rest: ((path: string) => {
+        restCalls.push(path);
+        return {};
+      }) as unknown as (path: string) => unknown,
+    });
+    // A cross-record rule: the two PRs fail only together, and the error names PR 2's record.
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.succeed(
+            batch.entries.length > 1
+              ? { ok: false, steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "error reviews/REV-000002.md: [follow-up.duplicate] duplicates another record" }] }
+              : passOutcome,
+          ),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checkLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.batch?.dropped).toEqual([]);
+    expect(r.pushed?.prs).toEqual([1]);
+    expect(restCalls.filter((p) => p.startsWith("/repos/o/r/pulls/2"))).toEqual([]);
+  });
+  it("auto-closes PRs dropped for checks-failed with structured feedback when closeDropped is enabled, without closing transient head-missing drops", async () => {
+    setup([1, 2]);
+    const restCalls: { path: string; method?: string; body?: unknown }[] = [];
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2)], {
+      rest: ((path: string, restOpts?: { method?: string; body?: unknown }) => {
+        restCalls.push({ path, method: restOpts?.method, body: restOpts?.body });
+        return {};
+      }) as unknown as (path: string) => unknown,
+    });
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.succeed(
+            batch.entries.some((e) => e.number === 1)
+              ? { ok: false, steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "error reviews/REV-000001.md: [schema.missing] missing field" }] }
+              : passOutcome,
+          ),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checkLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed?.prs).toEqual([2]);
+    expect(r.batch?.dropped).toContainEqual(expect.objectContaining({ number: 1, reason: "checks-failed" }));
+    expect(restCalls).toEqual([
+      expect.objectContaining({ path: "/repos/o/r/pulls/1/reviews", method: "POST" }),
+      expect.objectContaining({ path: "/repos/o/r/pulls/1", method: "PATCH", body: { state: "closed" } }),
+    ]);
+  });
+
+  describe("a failed close of a dropped PR", () => {
+    const failPr1 = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.succeed(
+            batch.entries.some((e) => e.number === 1)
+              ? { ok: false, steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "error reviews/REV-000001.md: [schema.missing] missing field" }] }
+              : passOutcome,
+          ),
+      }),
+    );
+
+    /** Two cycles; the first `failures` answers to `step` fail with a 502. Returns the REST calls and the log lines. */
+    const twoCycles = async (step: "POST" | "PATCH", failures = 1, firstHead = true) => {
+      setup([1, 2]);
+      const calls: string[] = [];
+      let left = failures;
+      let open = [pull(1), pull(2)];
+      const ghLayer = fakeGitHubLayer(() => open, {
+        rest: ((path: string, o?: { method?: string }) => {
+          calls.push(`${o?.method} ${path}`);
+          if (o?.method === step && left > 0) {
+            left--;
+            return Effect.fail(new GitHubHttpError({ status: 502, path, message: "HTTP 502" }));
+          }
+          return {};
+        }) as unknown as (path: string) => unknown,
+      });
+      const logs: Record<string, unknown>[] = [];
+      const capture = Logger.make(({ message, fiber }) => {
+        const msg = Array.isArray(message) ? message.join(" ") : String(message);
+        logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+      });
+      const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: failPr1 });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          yield* t.cycle();
+          // The author pushed a fix before the next cycle: PR 1 now has another head.
+          if (!firstHead) open = [pull(1, { headRefOid: "f".repeat(40), updatedAt: "2026-12-14T11:00:00Z" }), pull(2)];
+          yield* t.cycle();
+        }).pipe(Effect.provide(Layer.mergeAll(layer, Logger.layer([capture])))),
+      );
+      return { calls: calls.filter((c) => c.includes("/pulls/1")), logs: logs.filter((l) => l.msg === "train.close-dropped-failed") };
+    };
+
+    it("is logged and sent again on the next cycle, without posting the comment twice", async () => {
+      const { calls, logs } = await twoCycles("PATCH");
+      expect(calls).toEqual([
+        "POST /repos/o/r/pulls/1/reviews",
+        "PATCH /repos/o/r/pulls/1",
+        "PATCH /repos/o/r/pulls/1",
+      ]);
+      expect(logs).toEqual([
+        expect.objectContaining({ pr: 1, step: "close", error: "TrainGitHub.HttpError", status: 502, attempt: 1, final: false }),
+      ]);
+    });
+
+    it("still closes when the comment fails, and posts the comment on the next cycle", async () => {
+      const { calls, logs } = await twoCycles("POST");
+      expect(calls).toEqual([
+        "POST /repos/o/r/pulls/1/reviews",
+        "PATCH /repos/o/r/pulls/1",
+        "POST /repos/o/r/pulls/1/reviews",
+      ]);
+      expect(logs).toEqual([expect.objectContaining({ pr: 1, step: "comment", status: 502 })]);
+    });
+
+    it("is not sent again once the author has pushed a new head", async () => {
+      const { calls } = await twoCycles("PATCH", 1, false);
+      expect(calls).toEqual(["POST /repos/o/r/pulls/1/reviews", "PATCH /repos/o/r/pulls/1"]);
+    });
   });
 });

@@ -10,9 +10,9 @@ import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
+import type { Designation } from "../../../checker/src/auto-review.ts";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
@@ -21,7 +21,7 @@ import { RecordCache } from "../../../checker/src/record-cache.ts";
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
-import { BudgetExhaustedError, RateLimitedError, effectivePrAuthor, type GitHubClient, type GhPull } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubClient, RateLimitedError, effectivePrAuthor, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
@@ -184,25 +184,45 @@ export class StepTimes {
 
 /** Per handler, at most 128 × 64 KiB. Only complete, single regular-file selections from immutable PR heads. */
 export class HeadFileCache {
-  private readonly entries = new Map<string, { path: string; bytes: Buffer }>();
+  private readonly entries = new Map<string, { path: string; bytes: Buffer; executable: boolean }>();
 
   get(sha: string, path: string): Buffer | undefined {
     const file = this.entries.get(sha);
     return file?.path === path ? file.bytes : undefined;
   }
 
-  remember(sha: string, path: string, abs: string): void {
+  getEntry(sha: string, path: string): { bytes: Buffer; executable: boolean } | undefined {
+    const file = this.entries.get(sha);
+    return file?.path === path ? { bytes: file.bytes, executable: file.executable } : undefined;
+  }
+
+  remember(sha: string, path: string, abs: string, executable = false): void {
     if (!existsSync(abs)) return;
     const st = statSync(abs);
     if (!st.isFile() || st.size > 64 * 1024) return;
-    this.rememberBytes(sha, path, readFileSync(abs));
+    this.rememberBytes(sha, path, readFileSync(abs), executable);
   }
 
-  rememberBytes(sha: string, path: string, bytes: Buffer): void {
+  rememberBytes(sha: string, path: string, bytes: Buffer, executable = false): void {
     if (bytes.length > 64 * 1024) return;
-    this.entries.set(sha, { path, bytes });
+    this.entries.set(sha, { path, bytes, executable });
     if (this.entries.size > 128) this.entries.delete(this.entries.keys().next().value!);
   }
+}
+
+const defaultGetHeadFile = GitHubClient.prototype.getHeadFile;
+const defaultGetHeadFileMode = GitHubClient.prototype.getHeadFileMode;
+const HEAD_FILE_MISS = Symbol("HeadFileMiss");
+
+function writeSingleHeadFile(targetDir: string, single: string, bytes: Buffer): Effect.Effect<void, unknown> {
+  return Effect.try({
+    try: () => {
+      const abs = join(targetDir, single);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, bytes);
+    },
+    catch: (e) => e,
+  });
 }
 
 export class HeadTrees {
@@ -212,112 +232,115 @@ export class HeadTrees {
   private readonly specials = new Map<string, Set<string>>();
   /** Per head SHA: regular file paths carrying executable mode bits (`0o111`) in the archive. */
   private readonly executables = new Map<string, Set<string>>();
-  private readonly runExtract = Effect.fn("hygiene.headTrees.extract")(function* (
-    trees: HeadTrees,
-    sha: string,
-    paths?: ReadonlySet<string>,
-    dir?: string,
-    checkout?: ArchiveCheckout,
-  ): Effect.fn.Return<string, unknown> {
-    const targetDir = dir ?? join(trees.scratch, `tree-${sha}-${randomUUID()}`);
-    return yield* Effect.gen(function* () {
-      yield* Effect.try({ try: () => mkdirSync(targetDir, { recursive: true }), catch: (e) => e });
-      const t = trees.times;
-      const single = paths?.size === 1 ? paths.values().next().value : undefined;
-      const eligibleSingle = single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
-        && safeRelative(`repo/${single}`) === single;
-      if (eligibleSingle && trees.headFiles) {
-        const bytes = trees.headFiles.get(sha, single);
-        if (bytes) {
+  private readonly runExtract = Effect.fn("hygiene.headTrees.extract")(
+    { self: this },
+    function* (
+      this: HeadTrees,
+      sha: string,
+      paths?: ReadonlySet<string>,
+      dir?: string,
+      checkout?: ArchiveCheckout,
+    ): Effect.fn.Return<string, unknown> {
+      const targetDir = dir ?? join(this.scratch, `tree-${sha}-${randomUUID()}`);
+      return yield* Effect.gen({ self: this }, function* () {
+        yield* Effect.try({ try: () => mkdirSync(targetDir, { recursive: true }), catch: (e) => e });
+        const t = this.times;
+        const single = paths?.size === 1 ? paths.values().next().value : undefined;
+        const eligibleSingle = single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
+          && safeRelative(`repo/${single}`) === single;
+        if (eligibleSingle && this.headFiles) {
+          const cached = this.headFiles.getEntry(sha, single);
+          if (cached) {
+            yield* writeSingleHeadFile(targetDir, single, cached.bytes);
+            this.specials.set(sha, new Set());
+            this.executables.set(sha, cached.executable ? new Set([single]) : new Set());
+            t?.count("head_file_cached");
+            return targetDir;
+          }
+        }
+        if (eligibleSingle && typeof this.gh.getHeadFile === "function" && typeof this.gh.getHeadFileMode === "function") {
+          const isTransient = (error: unknown) =>
+            error !== HEAD_FILE_MISS && !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError);
+          const fetchHeadFile = this.gh.getHeadFile === defaultGetHeadFile && typeof this.gh.getHeadFileEffect === "function"
+            ? this.gh.getHeadFileEffect(sha, single)
+            : port(() => this.gh.getHeadFile(sha, single));
+          const fetchHeadFileMode = this.gh.getHeadFileMode === defaultGetHeadFileMode && typeof this.gh.getHeadFileModeEffect === "function"
+            ? this.gh.getHeadFileModeEffect(sha, single)
+            : port(() => this.gh.getHeadFileMode(sha, single));
+          const headFileStep = fetchHeadFile.pipe(
+            Effect.catchIf(isTransient, () => Effect.succeed(undefined)),
+            Effect.filterOrFail((b): b is Buffer => b !== undefined, () => HEAD_FILE_MISS),
+          );
+          const headModeStep = fetchHeadFileMode.pipe(
+            Effect.catchIf(isTransient, () => Effect.succeed(undefined)),
+            Effect.filterOrFail((m): m is "100644" | "100755" => m !== undefined, () => HEAD_FILE_MISS),
+          );
+          const combined = Effect.all([headFileStep, headModeStep], { concurrency: 2 });
+          const pair = yield* (t ? t.timeEffect("head_file", combined) : combined).pipe(
+            Effect.catchIf((e) => e === HEAD_FILE_MISS, () => Effect.succeed(undefined)),
+          );
+          if (pair) {
+            const [bytes, mode] = pair;
+            const executable = mode === "100755";
+            yield* writeSingleHeadFile(targetDir, single, bytes);
+            this.specials.set(sha, new Set());
+            this.executables.set(sha, executable ? new Set([single]) : new Set());
+            this.headFiles?.rememberBytes(sha, single, bytes, executable);
+            t?.count("head_file_api");
+            return targetDir;
+          }
+        }
+        t?.count("archives");
+        const download = port(() => this.gh.downloadArchive(sha));
+        const a = yield* (t ? t.timeEffect("archive", download) : download);
+        // Includes streamed transfer and decompression even when we only write changed files.
+        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, paths, checkout?.add.bind(checkout)));
+        const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
+        this.specials.set(sha, new Set(r.special));
+        this.executables.set(sha, new Set(r.executable ?? []));
+        if (eligibleSingle && this.headFiles && r.files === 1 && !r.special.includes(single)) {
+          const executable = r.executable?.includes(single) ?? false;
           yield* Effect.try({
-            try: () => {
-              const abs = join(targetDir, single);
-              mkdirSync(dirname(abs), { recursive: true });
-              writeFileSync(abs, bytes);
-            },
+            try: () => this.headFiles!.remember(sha, single, join(targetDir, single), executable),
             catch: (e) => e,
           });
-          t?.count("head_file_cached");
-          return targetDir;
         }
-      }
-      if (eligibleSingle && typeof trees.gh.getHeadFile === "function") {
-        const fetchHeadFile = port(() => trees.gh.getHeadFile(sha, single));
-        const timedHeadFile = t ? t.timeEffect("head_file", fetchHeadFile) : fetchHeadFile;
-        const bytes = yield* timedHeadFile.pipe(
-          Effect.catchIf(
-            (error) => !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError),
-            () => Effect.succeed(undefined),
-          ),
-        );
-        if (bytes) {
-          yield* Effect.try({
-            try: () => {
-              const abs = join(targetDir, single);
-              mkdirSync(dirname(abs), { recursive: true });
-              writeFileSync(abs, bytes);
-            },
-            catch: (e) => e,
-          });
-          trees.specials.set(sha, new Set());
-          trees.executables.set(sha, new Set());
-          trees.headFiles?.rememberBytes(sha, single, bytes);
-          t?.count("head_file_api");
-          return targetDir;
-        }
-      }
-      t?.count("archives");
-      const download = port(() => trees.gh.downloadArchive(sha));
-      const a = yield* (t ? t.timeEffect("archive", download) : download);
-      // Includes streamed transfer and decompression even when we only write changed files.
-      const unpack = port(() => extractTarGz(a.body, targetDir, trees.limits, paths, checkout?.add.bind(checkout)));
-      const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
-      trees.specials.set(sha, new Set(r.special));
-      trees.executables.set(sha, new Set(r.executable ?? []));
-      if (eligibleSingle && trees.headFiles && r.files === 1 && !r.special.includes(single)) {
-        yield* Effect.try({
-          try: () => trees.headFiles!.remember(sha, single, join(targetDir, single)),
-          catch: (e) => e,
-        });
-      }
-      return targetDir;
-    }).pipe(
-      Effect.onExit((exit) =>
-        Exit.isFailure(exit)
-          ? Effect.sync(() => rmSync(targetDir, { recursive: true, force: true }))
-          : Effect.void,
-      ),
-    );
-  });
+        return targetDir;
+      }).pipe(
+        Effect.onError(() => Effect.sync(() => rmSync(targetDir, { recursive: true, force: true }))),
+      );
+    },
+  );
 
   private readonly runLoadValidationRepo = Effect.fn("hygiene.headTrees.loadValidationRepo")(
+    { self: this },
     function* (
-      trees: HeadTrees,
+      this: HeadTrees,
       sha: string,
       issues: Issue[],
       cache?: RecordCache,
     ): Effect.fn.Return<ReturnType<typeof loadRepo>, unknown, Scope.Scope> {
-      const existing = trees.roots.get(sha);
+      const existing = this.roots.get(sha);
       if (existing) {
         const dir = yield* port(() => existing);
         const load = () => loadRepo(dir, issues, cache, undefined, undefined);
         return yield* Effect.try({
-          try: () => (trees.times ? trees.times.timeSync("load", load) : load()),
+          try: () => (this.times ? this.times.timeSync("load", load) : load()),
           catch: (e) => e,
         });
       }
       const { dir, checkout } = yield* Effect.acquireRelease(
         Effect.sync(() => {
-          const targetDir = join(trees.scratch, `validation-${randomUUID()}`);
+          const targetDir = join(this.scratch, `validation-${randomUUID()}`);
           return { dir: targetDir, checkout: new ArchiveCheckout(targetDir) };
         }),
         ({ dir: targetDir }) => Effect.sync(() => rmSync(targetDir, { recursive: true, force: true })),
       );
-      yield* trees.extractEffect(sha, undefined, dir, checkout);
-      trees.times?.count(checkout.source ? "tree_memory" : "tree_spill");
+      yield* this.extractEffect(sha, undefined, dir, checkout);
+      this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
       const load = () => loadRepo(dir, issues, cache, undefined, checkout.source);
       return yield* Effect.try({
-        try: () => (trees.times ? trees.times.timeSync("load", load) : load()),
+        try: () => (this.times ? this.times.timeSync("load", load) : load()),
         catch: (e) => e,
       });
     },
@@ -333,12 +356,12 @@ export class HeadTrees {
   ) {}
 
   private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {
-    return this.runExtract(this, sha, paths, dir, checkout);
+    return this.runExtract(sha, paths, dir, checkout);
   }
 
   /** Effect workflow that loads a validation repo for `sha` with scoped scratch-directory cleanup. */
   loadValidationRepoEffect(sha: string, issues: Issue[], cache?: RecordCache): Effect.Effect<ReturnType<typeof loadRepo>, unknown> {
-    return this.runLoadValidationRepo(this, sha, issues, cache);
+    return this.runLoadValidationRepo(sha, issues, cache);
   }
 
   /** A complete head already on disk (e.g. a conflict) needs no second download. */
@@ -349,7 +372,13 @@ export class HeadTrees {
   /** Only full roots can serve merged-tree validation, even for an already inspected PR head. */
   root(sha: string): Promise<string> {
     let p = this.roots.get(sha);
-    if (!p) this.roots.set(sha, (p = Effect.runPromise(this.extractEffect(sha))));
+    if (!p) {
+      p = Effect.runPromise(this.extractEffect(sha));
+      this.roots.set(sha, p);
+      void p.catch(() => {
+        if (this.roots.get(sha) === p) this.roots.delete(sha);
+      });
+    }
     return p;
   }
 
@@ -358,7 +387,12 @@ export class HeadTrees {
     if (!paths.size || this.roots.has(sha) || this.heads.has(sha)) return;
     const root = Effect.runPromise(this.extractEffect(sha, paths));
     this.heads.set(sha, { paths, root });
-    await root;
+    try {
+      await root;
+    } catch (e) {
+      if (this.heads.get(sha)?.root === root) this.heads.delete(sha);
+      throw e;
+    }
   }
 
   async file(sha: string, path: string): Promise<{ abs: string; size: number } | undefined> {
@@ -419,13 +453,31 @@ function tiersKey(tiers?: ReadonlyMap<number, Tier>): string {
   return createHash("sha1").update([...tiers].sort((x, y) => x[0] - y[0]).map(([id, t]) => `${id}=${t}`).join(",")).digest("base64");
 }
 
+/** Order-independent content key of a designation map. */
+export function designationsKey(designations?: ReadonlyMap<string, Designation>): string {
+  if (!designations?.size) return "-";
+  return createHash("sha1")
+    .update(
+      [...designations]
+        .sort((x, y) => x[0].localeCompare(y[0]))
+        .map(([id, d]) => `${id}=${d.verdict}:${d.severity ?? ""}:${d.duplicate_of ?? ""}:${d.effect}:${d.confirmed ? 1 : 0}:${d.at}:${d.proof_related ? 1 : 0}:${d.prover_verified ? 1 : 0}:${d.confidence ?? ""}:${d.unverified_execution ? 1 : 0}`)
+        .join(","),
+    )
+    .digest("base64");
+}
+
 export class TreeValidation {
   readonly records = new RecordCache();
   private readonly results = new Map<string, { policy: Policy; governance: GovernanceRoster; issues: readonly Issue[] }>();
   constructor(private readonly maxResults = 32, private readonly today: () => string = () => new Date().toISOString().slice(0, 10)) {}
 
-  get(sha: string, trusted: TrustedConfig, tiers?: ReadonlyMap<number, Tier>): readonly Issue[] | undefined {
-    const k = `${sha}:${this.today()}:${tiersKey(tiers)}`;
+  get(
+    sha: string,
+    trusted: TrustedConfig,
+    tiers?: ReadonlyMap<number, Tier>,
+    designations?: ReadonlyMap<string, Designation>,
+  ): readonly Issue[] | undefined {
+    const k = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
     const r = this.results.get(k);
     if (!r || r.policy !== trusted.policy || r.governance !== trusted.governance) return undefined;
     this.results.delete(k); // most recently used last
@@ -433,8 +485,14 @@ export class TreeValidation {
     return r.issues;
   }
 
-  set(sha: string, trusted: TrustedConfig, issues: Issue[], tiers?: ReadonlyMap<number, Tier>): void {
-    const k = `${sha}:${this.today()}:${tiersKey(tiers)}`;
+  set(
+    sha: string,
+    trusted: TrustedConfig,
+    issues: Issue[],
+    tiers?: ReadonlyMap<number, Tier>,
+    designations?: ReadonlyMap<string, Designation>,
+  ): void {
+    const k = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
     this.results.delete(k);
     this.results.set(k, { policy: trusted.policy, governance: trusted.governance, issues: Object.freeze([...issues]) });
     while (this.results.size > this.maxResults) this.results.delete(this.results.keys().next().value!);
@@ -447,11 +505,11 @@ export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(func
   trusted: TrustedConfig,
   sha: string,
   paths: string[],
-  o: { tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  o: { tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Effect.fn.Return<Issue[], unknown> {
   const t = trees.times;
   const memo = o.memo;
-  const known = memo?.get(sha, trusted, o.tiers);
+  const known = memo?.get(sha, trusted, o.tiers, o.designations);
   if (known) {
     t?.count("tree_cached");
     return keepTreeIssues([...known], paths);
@@ -464,19 +522,20 @@ export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(func
       : port(() => trees.loadValidationRepo(sha, issues, cache))
   );
   repo.governance = trusted.governance;
-  const check = () => validateContent(repo, trusted.policy, { tiers: o.tiers, cache });
+  const check = () => validateContent(repo, trusted.policy, { tiers: o.tiers, designations: o.designations, cache });
   const validated = yield* Effect.try({
     try: () => (t ? t.timeSync("validate", check) : check()),
     catch: (e) => e,
   });
   issues.push(...validated);
-  memo?.set(sha, trusted, issues, o.tiers);
+  memo?.set(sha, trusted, issues, o.tiers, o.designations);
   return keepTreeIssues(issues, paths);
 });
 
 /** `validate` on the tree at `sha` with the TRUSTED policy and roster; issues restricted to changed paths. */
 export async function validateHeadTree(
-  trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[], o: { tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[],
+  o: { tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Promise<Issue[]> {
   return Effect.runPromise(validateHeadTreeEffect(trees, trusted, sha, paths, o));
 }
@@ -548,9 +607,9 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
   trusted: TrustedConfig,
   pr: { number: number; head_sha: string },
   paths: string[],
-  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Effect.fn.Return<Issue[], unknown> {
-  const v = { tiers: o.tiers, memo: o.memo };
+  const v = { tiers: o.tiers, designations: o.designations, memo: o.memo };
   if (o.groupSha) return yield* validateHeadTreeEffect(trees, trusted, o.groupSha, paths, v);
   const merge = yield* resolveMergeResultEffect(gh, pr.number, pr.head_sha, o);
   if (merge.state === "merged") return yield* validateHeadTreeEffect(trees, trusted, merge.sha, paths, v);
@@ -569,7 +628,7 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
  */
 export async function validateMergeTree(
   gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, pr: { number: number; head_sha: string }, paths: string[],
-  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Promise<Issue[]> {
   return runHttpClient(validateMergeTreeEffect(gh, trees, trusted, pr, paths, o));
 }
@@ -625,7 +684,7 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       headRepoFullName: p.head.repo?.full_name,
       headRepoOwner: p.head.repo?.owner,
     });
-    return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, changed_files: p.changed_files };
+    return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, draft: Boolean(p.draft), changed_files: p.changed_files };
   });
 
   const listCommitsEffect = Effect.fn("hygiene.github.listCommits")(function* (n: number): Effect.fn.Return<CommitInput[], unknown> {
@@ -675,7 +734,10 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     const baseSha = p.base?.sha;
     if (!baseSha) return undefined;
     if (typeof gh.getHeadFile === "function") {
-      const bytes = yield* port(() => gh.getHeadFile(baseSha, path)).pipe(
+      const fetchBase = gh.getHeadFile === defaultGetHeadFile && typeof gh.getHeadFileEffect === "function"
+        ? gh.getHeadFileEffect(baseSha, path)
+        : port(() => gh.getHeadFile(baseSha, path));
+      const bytes = yield* fetchBase.pipe(
         Effect.catchIf(
           (error) => !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError),
           () => Effect.succeed(undefined),
@@ -748,8 +810,11 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
   });
 
   const closeEffect = Effect.fn("hygiene.github.close")(function* (n: number): Effect.fn.Return<void, unknown> {
-    // The reason code is in the shrincs-gate check-run output (REQ-742); no comment is posted (REQ-762).
     yield* port(() => gh.closePr(n));
+  });
+
+  const commentOnPrEffect = Effect.fn("hygiene.github.commentOnPr")(function* (n: number, body: string): Effect.fn.Return<void, unknown> {
+    yield* port(() => gh.commentOnPr(n, body));
   });
 
   const listOpenPrsByAuthorEffect = Effect.fn("hygiene.github.listOpenPrsByAuthor")(function* (
@@ -759,8 +824,18 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     return appLabel(label) && LOGIN.test(login) ? yield* port(() => gh.listOpenPrNumbers(login, label)) : [];
   });
 
+  /** Entry names of a directory on the PR's base commit; empty when it does not exist. */
+  const listBaseDirEffect = Effect.fn("hygiene.github.listBaseDir")(function* (n: number, dir: string): Effect.fn.Return<string[], unknown> {
+    const p = yield* pullEffect(n);
+    const baseSha = p.base?.sha;
+    if (!baseSha) return yield* Effect.fail(new Error("hygiene: pull request has no base sha"));
+    const entries = yield* port(() => gh.listDir(baseSha, dir));
+    return entries.map((e) => e.name);
+  });
+
   return {
     getPr: (n) => Effect.runPromise(getPrEffect(n)),
+    listBaseDir: (n, dir) => Effect.runPromise(listBaseDirEffect(n, dir)),
     listCommits: (n) => Effect.runPromise(listCommitsEffect(n)),
     listFiles: (n) => Effect.runPromise(listFilesEffect(n)),
     readFile: (sha, path) => Effect.runPromise(readFileEffect(sha, path)),
@@ -774,6 +849,7 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     postCheckRun: (run) => Effect.runPromise(postCheckRunEffect(gh, run)),
     setLabels: (n, change) => Effect.runPromise(setLabelsEffect(n, change)),
     close: (n) => Effect.runPromise(closeEffect(n)),
+    commentOnPr: (n, body) => Effect.runPromise(commentOnPrEffect(n, body)),
     listOpenPrsByAuthor: (login, label) => Effect.runPromise(listOpenPrsByAuthorEffect(login, label)),
   };
 }
@@ -861,6 +937,85 @@ export class PeopleCache {
   }
 
   async get(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<Map<number, SnapshotPerson>> {
+    return runHttpClient(this.getEffect(api, sleep, waits));
+  }
+}
+
+/**
+ * Live auto-review designations from the Task API (`GET /internal/designations`), cached for `ttlMs` with
+ * singleflight in-flight deduplication. Treats HTTP 404 as an empty map so Lambda can deploy before the endpoint is live.
+ */
+export class DesignationsCache {
+  private cached: { at: number; designations: Map<string, Designation> } | undefined;
+  private inFlight: Promise<Map<string, Designation>> | undefined;
+  private readonly runGet = Effect.fn("hygiene.designationsCache.get")(function* (
+    cache: DesignationsCache,
+    api: TaskApiClient,
+    sleep?: Sleep,
+    waits: readonly number[] = LEASE_RETRY_WAITS_MS,
+  ): Effect.fn.Return<Map<string, Designation>, unknown> {
+    if (cache.cached && cache.now() - cache.cached.at < cache.ttlMs) return cache.cached.designations;
+    if (cache.inFlight) {
+      const pending = cache.inFlight;
+      return yield* Effect.tryPromise({ try: () => pending, catch: (error) => error });
+    }
+    let resolve!: (designations: Map<string, Designation>) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<Map<string, Designation>>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    promise.catch(() => {});
+    cache.inFlight = promise;
+    const fetchDesignations = async (): Promise<{ designations?: Designation[] }> => {
+      if (typeof api.designations !== "function") return { designations: [] };
+      try {
+        return await api.designations<Designation>();
+      } catch (error) {
+        if (error instanceof TaskApiError && error.status === 404) return { designations: [] };
+        throw error;
+      }
+    };
+    let settled = false;
+    return yield* verifyLeasePatientlyEffect(fetchDesignations, sleep, waits).pipe(
+      Effect.map((res) => {
+        const designations = new Map<string, Designation>(
+          (res.designations ?? [])
+            .filter((d): d is Designation => !!d && typeof d.object === "string")
+            .map((d) => [d.object, d]),
+        );
+        cache.cached = { at: cache.now(), designations };
+        return designations;
+      }),
+      Effect.tap((designations) => Effect.sync(() => {
+        settled = true;
+        if (cache.inFlight === promise) cache.inFlight = undefined;
+        resolve(designations);
+      })),
+      Effect.tapError((error) => Effect.sync(() => {
+        settled = true;
+        if (cache.inFlight === promise) cache.inFlight = undefined;
+        reject(error);
+      })),
+      Effect.ensuring(Effect.sync(() => {
+        if (!settled) {
+          if (cache.inFlight === promise) cache.inFlight = undefined;
+          reject(new Error("designations-cache-interrupted"));
+        }
+      })),
+    );
+  });
+  constructor(
+    private readonly ttlMs = 60_000,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** Effect workflow that reads and caches live designations with patient retry. */
+  getEffect(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Effect.Effect<Map<string, Designation>, unknown> {
+    return this.runGet(this, api, sleep, waits);
+  }
+
+  async get(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<Map<string, Designation>> {
     return runHttpClient(this.getEffect(api, sleep, waits));
   }
 }
@@ -985,20 +1140,26 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
       const all = yield* readPeopleEffect();
       return ids.map((id) => ({ user_id: id, tier: all.get(id)?.tier ?? "T0", involved: !maintainers.has(id) }));
     }
-    const snapshot = yield* readPeopleEffect().pipe(Effect.catch(() => Effect.succeed(new Map<number, SnapshotPerson>())));
+    // No fallback to an empty snapshot: co-authors named only by login would go unresolved and an approver who
+    // co-authored the PR would count as uninvolved. A failed read propagates and the handler counts nothing.
+    const snapshot = yield* readPeopleEffect();
     const co = coAuthorIds(subject.commits, snapshot);
     // REQ-813 / ADR 5014: tier + involvement from the Task API. Errors propagate; the handler then counts nothing.
     const r = yield* port(() => api.approverInvolvement({ pr, author: subject.author, approvers: ids, co_authors: co.filter((id) => id !== subject.author) }));
     const byId = new Map(r.approvers.map((a) => [a.user_id, a]));
     return ids.map((id) => {
       const a = byId.get(id);
-      return { user_id: id, tier: (a?.tier ?? "T0") as Tier, involved: a ? a.involved : true };
+      // Fail closed: only an explicit `involved: false` lets an approval count (a missing or malformed field is involved).
+      return { user_id: id, tier: (a?.tier ?? "T0") as Tier, involved: a?.involved !== false };
     });
   });
 
   return {
     async verifyLease(q) {
       return verifyLeasePatiently(() => api.verifyLease(q), sleep);
+    },
+    async heldIds(holder) {
+      return verifyLeasePatiently(() => api.heldIds(holder), sleep);
     },
     postEvent: (ev) => Effect.runPromise(postEventEffect(ev)),
     person: (id) => runHttpClient(personEffect(id)),

@@ -1,9 +1,18 @@
 // Task import from the repo (REQ-301) and synthesis of review slots / unsolicited-finding (REQ-301, REQ-591).
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
 import { enrollGraveyardMission, isMisalignmentTask, settleMisalignmentRepoDeliverables } from "./graveyard-mission.ts";
+import {
+  GUARDRAIL_REASON,
+  guardrailPolicy,
+  heldTaskIdsFromReleases,
+  isGuardrailHeld,
+  type GuardrailPolicy,
+  type GuardrailReleaseHolderRow,
+} from "./guardrail.ts";
+import { linkedAccountNotCounted } from "./linked-accounts.ts";
 import { settleLedger } from "./settle.ts";
 import {
-  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, classifyReviews, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type DeriveContext, type FindingFrontMatter, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
+  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, bypassWindowCampaignIds, campaignById, classifyReviews, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type CampaignConfig, type DeriveContext, type FindingFrontMatter, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
 } from "@shrincs/checker";
 import { appendAudit, suppressed } from "./audit.ts";
 import { Effect, Schema } from "effect";
@@ -47,6 +56,18 @@ export interface TaskRow {
   imported_at: string;
   /** Active task window (ADR 0041): 1 while an open task waits in the backlog and is not on offer; 0 otherwise. */
   backlog: number;
+  /** Optional parameterized external-repo campaign slug (`campaigns/<slug>/campaign.yaml`). */
+  campaign: string | null;
+  /** Parent task ID when this task was spawned as a bounded follow-up or child task. */
+  parent_task: string | null;
+  /** Follow-up depth in a bounded fan-out tree (0 = seed, 1 = depth-1 follow-up, ...). */
+  follow_up_depth: number;
+  /** Maximum follow-up depth allowed from this task (inclusive); null = unbounded. */
+  max_follow_up_depth: number | null;
+  /** Minimum `follow_ups` required on a deliverable answering this task; null = optional. */
+  follow_up_min: number | null;
+  /** Maximum `follow_ups` allowed on a deliverable answering this task; null = global policy cap. */
+  follow_up_max: number | null;
 }
 
 export const UNSOLICITED = "unsolicited-finding";
@@ -254,6 +275,7 @@ function moveGeneratedTask(ctx: Ctx, t: TaskRow, now: string, actor: string, req
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`UPDATE tasks SET id = ${to} WHERE id = ${t.id}`;
+      yield* sql`UPDATE tasks SET parent_task = ${to} WHERE parent_task = ${t.id}`;
       yield* sql`UPDATE leases SET task = ${to} WHERE task = ${t.id}`;
       yield* sql`UPDATE notes SET task = ${to} WHERE task = ${t.id}`;
       yield* sql`UPDATE implementer_entries SET round_task = ${to} WHERE round_task = ${t.id}`;
@@ -383,28 +405,61 @@ export function requireFinalAutoReview(ctx: Ctx): boolean {
   return Boolean((ctx.autoReview || ctx.autoReviewGate) && Number(ctx.policy.quorum.auto_review_min_swarm_reviews ?? 0) > 0);
 }
 
-export function deriveCtx(ctx: Ctx): DeriveContext {
-  return buildDeriveCtx(ctx, designationLookup);
+/**
+ * The derivation context for `repo` (default: the imported content). `repo` is where review IDs are resolved to their
+ * reviewer and subject authors for the linked-account rule; pass it when deriving content other than `ctx.repo`.
+ */
+export function deriveCtx(ctx: Ctx, repo: RepoContent | null = ctx.repo): DeriveContext {
+  return buildDeriveCtx(ctx, designationLookup, repo);
 }
 
 /** Automatic review evaluates peer evidence without reading prior designations. */
-export function deriveCtxWithoutDesignations(ctx: Ctx): DeriveContext {
-  return buildDeriveCtx(ctx);
+export function deriveCtxWithoutDesignations(ctx: Ctx, repo: RepoContent | null = ctx.repo): DeriveContext {
+  return buildDeriveCtx(ctx, undefined, repo);
 }
 
-function buildDeriveCtx(ctx: Ctx, lookup?: typeof designationLookup): DeriveContext {
+/**
+ * `dctx` with its per-person and per-finding SQLite reads remembered. Only for a pass that writes nothing between its
+ * first and last derivation: settlement and the auto-review enqueue derive every finding and asked for the same few
+ * hundred people tens of thousands of times per import.
+ */
+export function memoizedReads(dctx: DeriveContext): DeriveContext {
+  const memo = <K, V>(read: (key: K) => V): ((key: K) => V) => {
+    const known = new Map<K, V>();
+    return (key) => {
+      if (known.has(key)) return known.get(key) as V;
+      const value = read(key);
+      known.set(key, value);
+      return value;
+    };
+  };
+  return {
+    ...dctx,
+    people: memo(dctx.people),
+    ...(dctx.activeReviewLeases ? { activeReviewLeases: memo(dctx.activeReviewLeases) } : {}),
+  };
+}
+
+function buildDeriveCtx(ctx: Ctx, lookup: typeof designationLookup | undefined, repo: RepoContent | null): DeriveContext {
   let reviewTimes: { byRevId: Map<string, string>; byPair: Map<string, string> } | null = null;
   const getReviewTimes = () => {
     if (reviewTimes) return reviewTimes;
     const byRevId = new Map<string, string>();
     const byPair = new Map<string, string>();
-    const leaseIdRows = readAll<{ id: string; issued_at: string }>(
+    const leaseIdRows = readAll<{ id: string; recorded_at: string | null }>(
       ctx.db,
-      (sql) => sql`SELECT i.id, l.issued_at FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE i.id LIKE 'REV-%'`,
+      (sql) =>
+        sql`SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
+            FROM lease_ids i
+            JOIN leases l ON l.id = i.lease
+            LEFT JOIN submissions s ON s.lease = l.id
+            WHERE i.id LIKE 'REV-%'
+            GROUP BY i.id, l.id, l.ended_at`,
     );
     for (const r of leaseIdRows) {
+      if (!r.recorded_at) continue;
       const prev = byRevId.get(r.id);
-      if (!prev || r.issued_at > prev) byRevId.set(r.id, r.issued_at);
+      if (!prev || r.recorded_at > prev) byRevId.set(r.id, r.recorded_at);
     }
     const histRows = readAll<{ reviewer: number; subject: string; at: string }>(
       ctx.db,
@@ -419,14 +474,28 @@ function buildDeriveCtx(ctx: Ctx, lookup?: typeof designationLookup): DeriveCont
     reviewTimes = { byRevId, byPair };
     return reviewTimes;
   };
+  let confirmations: Map<string, number> | undefined;
   return {
+    humanConfirmed: (reviewId, reviewer) => {
+      confirmations ??= new Map(runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ review: string; person: number }>`SELECT review, person FROM human_confirmations`;
+        }),
+      ).map((r) => [r.review, r.person]));
+      return confirmations.get(reviewId) === reviewer;
+    },
     policy: ctx.policy,
     now: ctx.now(),
     people: (id: number) => {
       const row = personRow(ctx, id);
       return { tier: (row?.tier ?? "T1") as Tier, badge: isBadge(ctx, id), conflicted: row ? isConflicted(ctx, row) : isImplementerId(ctx, id) };
     },
-    designation: lookup?.(ctx),
+    designation: lookup?.(ctx, { repo }),
+    // Independence (REQ-593, REQ-596, REQ-204): a review by an account linked to an author of its subject (flagged
+    // cluster, recorded violation, declared second account) does not count toward quorum. Without links nothing changes.
+    notCounted: linkedAccountNotCounted(ctx, repo),
     requireFinalAutoReview: requireFinalAutoReview(ctx),
     reviewRecordedAt: (reviewId, reviewer, subjectId) => {
       const times = getReviewTimes();
@@ -469,8 +538,17 @@ export interface SynthSpec {
   priority?: number;
   /** False when title/scope embeds contributor-written text (forces Part 8 envelope). Default true. */
   scopeByMaintainer?: boolean;
+  /** True when a newly synthesized task must bypass backlog deferral and enter the active window immediately. */
+  unwindowed?: boolean;
   /** Extra fields for the `task.synthesize` audit entry, for tasks a rebuild restores from it (question sourcing, ADR 0040). */
   audit?: Record<string, unknown>;
+  /** Campaign & bounded follow-up lineage metadata. */
+  campaign?: string | null;
+  parentTask?: string | null;
+  followUpDepth?: number;
+  maxFollowUpDepth?: number | null;
+  followUpMin?: number | null;
+  followUpMax?: number | null;
 }
 
 export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, actor: string): boolean {
@@ -524,18 +602,26 @@ export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, ac
   const scope = spec.scope ?? `Assigned ${spec.kind} of ${spec.subject} (review round ${spec.round}). Follow protocol/templates/${spec.kind}.md.`;
   const trusted = spec.scopeByMaintainer === false ? 0 : 1;
   // Active task window (ADR 0041): a generated question enters the backlog when the active set is full.
-  const backlog = placeNewTask(ctx, { kind: spec.kind, synthetic: 1, subject: spec.subject, slots: spec.slots });
+  const backlog = placeNewTask(ctx, { kind: spec.kind, synthetic: 1, subject: spec.subject, slots: spec.slots, unwindowed: spec.unwindowed });
   const targetsJson = JSON.stringify(spec.targets);
   const pinsJson = JSON.stringify(spec.pins ?? []);
   const priority = spec.priority ?? 0;
   const deliverable = spec.deliverable ?? (spec.kind === "finding-review" ? "One review file: findings/<FND>/reviews/<REV>.md" : "One review file: reviews/<REV>.md");
   const authorsJson = JSON.stringify(spec.authors);
   const importedAt = iso(now);
+  const campaign = spec.campaign ?? null;
+  const parentTask = spec.parentTask ?? null;
+  const followUpDepth = spec.followUpDepth ?? 0;
+  const maxFollowUpDepth = spec.maxFollowUpDepth ?? null;
+  const followUpMin = spec.followUpMin ?? null;
+  const followUpMax = spec.followUpMax ?? null;
   writeSql(
     ctx.db,
     (sql) => sql`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, badge_slots, priority,
-      points_basis, deliverable, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at, backlog)
-     VALUES (${id}, ${spec.kind}, ${spec.title}, ${scope}, ${trusted}, ${targetsJson}, ${spec.baseline}, ${pinsJson}, ${spec.track}, ${spec.minTier}, '[]', ${spec.slots}, ${spec.badgeSlots}, ${priority}, 'by-outcome', ${deliverable}, 'open', 1, ${spec.subject}, ${spec.round}, ${authorsJson}, ${spec.severity}, ${available}, ${importedAt}, ${backlog})`,
+      points_basis, deliverable, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at, backlog,
+      campaign, parent_task, follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max)
+     VALUES (${id}, ${spec.kind}, ${spec.title}, ${scope}, ${trusted}, ${targetsJson}, ${spec.baseline}, ${pinsJson}, ${spec.track}, ${spec.minTier}, '[]', ${spec.slots}, ${spec.badgeSlots}, ${priority}, 'by-outcome', ${deliverable}, 'open', 1, ${spec.subject}, ${spec.round}, ${authorsJson}, ${spec.severity}, ${available}, ${importedAt}, ${backlog},
+      ${campaign}, ${parentTask}, ${followUpDepth}, ${maxFollowUpDepth}, ${followUpMin}, ${followUpMax})`,
   );
   appendAudit(ctx.db, {
     at: importedAt, actor, op: "task.synthesize", object: id, prior_state: null, new_state: "open", request_id: requestId,
@@ -577,6 +663,7 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
   const isPinCompatibleWithCurrent = (ref: { pin: string; path?: string; blob?: string }): boolean => {
     const oldPin = pinById.get(ref.pin);
     if (!oldPin) return false;
+    if (oldPin.baseline === "EXT") return true;
     const curPin = currentPinByKey.get(oldPin.key);
     if (!curPin || oldPin.repo !== curPin.repo || oldPin.commit !== curPin.commit) return false;
     if (typeof ref.path === "string") {
@@ -595,6 +682,7 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
   withPlacement(ctx, () => tx(ctx.db, () => {
     seedCounters(ctx, repo);
     const existingTasks = new Map(readAll<TaskRow>(ctx.db, (sql) => sql`SELECT * FROM tasks`).map((t) => [t.id, t]));
+    const bypassWindowCampaigns = bypassWindowCampaignIds(repo.campaigns);
     const seen = new Set<string>();
     for (const f of repo.tasks) {
       const d = f.data;
@@ -619,24 +707,34 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
       if ((base === "open" || base === "stale-baseline") && prev?.base_state === "done") base = "done";
       const bulkCap = typeof ctx.policy.dispatch.bulk_lead_research_priority_cap === "number" ? ctx.policy.dispatch.bulk_lead_research_priority_cap : null;
       const priority = d.kind === "lead-research" && !d.scope_author_maintainer && bulkCap !== null ? Math.min(d.priority ?? 0, bulkCap) : (d.priority ?? 0);
+      const campaign = d.campaign ?? null;
+      const parentTask = d.parent ?? null;
+      const followUpDepth = d.follow_up_depth ?? 0;
+      const maxFollowUpDepth = d.max_follow_up_depth ?? null;
+      const followUpMin = d.follow_up_min ?? null;
+      const followUpMax = d.follow_up_max ?? null;
       const fields = [
         d.kind, d.title, d.scope, d.scope_author_maintainer ? 1 : 0, JSON.stringify(d.targets ?? []), d.baseline ?? repo.baselineCurrent,
         JSON.stringify(cited), d.skill_track, d.min_tier, JSON.stringify(d.tools_needed ?? []), d.slots, priority,
         String(d.points_basis), d.deliverable ?? "", base, f.path, now,
+        campaign, parentTask, followUpDepth, maxFollowUpDepth, followUpMin, followUpMax,
       ] as const;
+      const bypassWindow = campaign !== null && bypassWindowCampaigns.has(campaign);
       if (!prev) {
         // Active task window (ADR 0041): a new task of a windowed kind is active while the active set has room and
-        // enters the backlog otherwise. A task that is not open takes no room: it waits in the backlog if it opens
-        // later. Tasks already here are not moved.
-        const fresh = { kind: d.kind, synthetic: 0, slots: d.slots };
+        // enters the backlog otherwise, unless its campaign explicitly enables `bypass_active_window`. A task that is
+        // not open takes no room: it waits in the backlog if it opens later. Tasks already here are not moved.
+        const fresh = { kind: d.kind, synthetic: 0, slots: d.slots, unwindowed: bypassWindow };
         const backlog = base === "open" ? placeNewTask(ctx, fresh) : windowed(taskWindow(ctx), fresh) && !suppressed.has(ctx.db) ? 1 : 0;
         writeSql(
           ctx.db,
           (sql) => sql`INSERT INTO tasks (kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, priority, points_basis,
-            deliverable, base_state, path, imported_at, id, available_at, backlog)
-            VALUES (${fields[0]}, ${fields[1]}, ${fields[2]}, ${fields[3]}, ${fields[4]}, ${fields[5]}, ${fields[6]}, ${fields[7]}, ${fields[8]}, ${fields[9]}, ${fields[10]}, ${fields[11]}, ${fields[12]}, ${fields[13]}, ${fields[14]}, ${fields[15]}, ${fields[16]}, ${d.id}, ${now}, ${backlog})`,
+            deliverable, base_state, path, imported_at, id, available_at, backlog,
+            campaign, parent_task, follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max)
+            VALUES (${fields[0]}, ${fields[1]}, ${fields[2]}, ${fields[3]}, ${fields[4]}, ${fields[5]}, ${fields[6]}, ${fields[7]}, ${fields[8]}, ${fields[9]}, ${fields[10]}, ${fields[11]}, ${fields[12]}, ${fields[13]}, ${fields[14]}, ${fields[15]}, ${fields[16]}, ${d.id}, ${now}, ${backlog},
+            ${fields[17]}, ${fields[18]}, ${fields[19]}, ${fields[20]}, ${fields[21]}, ${fields[22]})`,
         );
-        appendAudit(ctx.db, { at: now, actor, op: "task.import", object: d.id, prior_state: null, new_state: base, request_id: requestId, data: { kind: d.kind, slots: d.slots, path: f.path, ...(backlog ? { backlog: true } : {}) } });
+        appendAudit(ctx.db, { at: now, actor, op: "task.import", object: d.id, prior_state: null, new_state: base, request_id: requestId, data: { kind: d.kind, slots: d.slots, path: f.path, ...(campaign ? { campaign } : {}), ...(backlog ? { backlog: true } : {}) } });
         res.imported++;
       } else {
         const unchanged =
@@ -655,12 +753,21 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
           prev.points_basis === fields[12] &&
           prev.deliverable === fields[13] &&
           prev.base_state === fields[14] &&
-          prev.path === fields[15];
-        if (!unchanged) {
+          prev.path === fields[15] &&
+          prev.campaign === fields[17] &&
+          prev.parent_task === fields[18] &&
+          prev.follow_up_depth === fields[19] &&
+          prev.max_follow_up_depth === fields[20] &&
+          prev.follow_up_min === fields[21] &&
+          prev.follow_up_max === fields[22];
+        const promoteBypass = bypassWindow && base === "open" && prev.backlog === 1;
+        if (!unchanged || promoteBypass) {
+          const nextBacklog = promoteBypass ? 0 : prev.backlog;
           writeSql(
             ctx.db,
             (sql) => sql`UPDATE tasks SET kind=${fields[0]}, title=${fields[1]}, scope=${fields[2]}, scope_by_maintainer=${fields[3]}, targets=${fields[4]}, baseline=${fields[5]}, pins=${fields[6]}, skill_track=${fields[7]}, min_tier=${fields[8]}, tools=${fields[9]}, slots=${fields[10]},
-              priority=${fields[11]}, points_basis=${fields[12]}, deliverable=${fields[13]}, base_state=${fields[14]}, path=${fields[15]}, imported_at=${fields[16]} WHERE id = ${d.id}`,
+              priority=${fields[11]}, points_basis=${fields[12]}, deliverable=${fields[13]}, base_state=${fields[14]}, path=${fields[15]}, imported_at=${fields[16]},
+              campaign=${fields[17]}, parent_task=${fields[18]}, follow_up_depth=${fields[19]}, max_follow_up_depth=${fields[20]}, follow_up_min=${fields[21]}, follow_up_max=${fields[22]}, backlog=${nextBacklog} WHERE id = ${d.id}`,
           );
           if (prev.base_state !== base) {
             appendAudit(ctx.db, { at: now, actor, op: "task.state", object: d.id, prior_state: prev.base_state, new_state: base, request_id: requestId, reason: "reimport" });
@@ -669,7 +776,7 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
         }
       }
     }
-    for (const t of readAll<TaskRow>(ctx.db, (sql) => sql`SELECT * FROM tasks WHERE synthetic = 0 AND base_state != 'retired'`)) {
+    for (const t of readAll<Pick<TaskRow, "id" | "base_state">>(ctx.db, (sql) => sql`SELECT id, base_state FROM tasks WHERE synthetic = 0 AND base_state != 'retired'`)) {
       if (seen.has(t.id)) continue;
       writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'retired' WHERE id = ${t.id}`);
       appendAudit(ctx.db, { at: now, actor, op: "task.state", object: t.id, prior_state: t.base_state, new_state: "retired", request_id: requestId, reason: "removed-from-main" });
@@ -692,8 +799,8 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
       settleAnsweredTasks(ctx, requestId, actor);
     }
   }));
-  if (opts.settle !== false) res.ledger_posted = settleLedger(ctx, repo, requestId);
   if (ctx.autoReview) tx(ctx.db, () => enqueueFromImport(ctx, repo, requestId));
+  if (opts.settle !== false) res.ledger_posted = settleLedger(ctx, repo, requestId);
   tx(ctx.db, () => refreshAllTiers(ctx, requestId));
   return res;
 }
@@ -1028,32 +1135,197 @@ export const FOLLOW_UP_RESTORED = "follow-up-restored";
 function synthesizeFollowUps(ctx: Ctx, repo: RepoContent, requestId: string, actor: string): number {
   const pol = followUpPolicy(ctx.policy);
   const all_ = deriveFollowUps(repo);
-  const want = autoTaskFollowUps(all_, pol);
-  const keep = new Set(want.map((d) => d.id));
+  const campaigns = campaignById(repo.campaigns);
+
+  // Map every carrying record (finding, graveyard, coverage) to its originating task/lease and pins
+  // so depth-bounded follow-up fan-out and campaign budgets are enforced deterministically.
+  const carrierOrigin = new Map<string, { taskId: string | null; leaseId: string | null; pins: string[] }>();
+  for (const b of repo.findings) {
+    const f = b.finding.data;
+    carrierOrigin.set(f.id, {
+      taskId: typeof f.task === "string" ? f.task : null,
+      leaseId: typeof f.lease === "string" ? f.lease : null,
+      pins: pinIdsOf(f),
+    });
+  }
+  for (const g of repo.graveyard) {
+    const d = g.data;
+    const taskId = typeof d.task === "string"
+      ? d.task
+      : (typeof d.subject === "string" && d.subject.startsWith("TASK-") ? d.subject : null);
+    carrierOrigin.set(d.id, {
+      taskId,
+      leaseId: typeof d.lease === "string" ? d.lease : null,
+      pins: pinIdsOf(d),
+    });
+  }
+  for (const c of repo.coverage) {
+    const d = c.data as { id?: unknown; task?: unknown; lease?: unknown; pins?: unknown };
+    if (typeof d.id !== "string") continue;
+    carrierOrigin.set(d.id, {
+      taskId: typeof d.task === "string" ? d.task : null,
+      leaseId: typeof d.lease === "string" ? d.lease : null,
+      pins: pinIdsOf(d as { pins?: { pin?: unknown }[] }),
+    });
+  }
+
+  // Resolve lease -> task for carriers that cite a lease without an explicit task ID.
+  const leaseIds = new Set<string>();
+  for (const d of all_) {
+    const o = carrierOrigin.get(d.source);
+    if (o && !o.taskId && o.leaseId) leaseIds.add(o.leaseId);
+  }
+  const leaseToTask = new Map<string, string>();
+  if (leaseIds.size > 0) {
+    for (const r of readAll<{ id: string; task: string }>(
+      ctx.db,
+      (sql) => sql`SELECT id, task FROM leases WHERE id IN ${sql.in([...leaseIds])}`,
+    )) {
+      leaseToTask.set(r.id, r.task);
+    }
+  }
+
+  // Load lineage metadata for every referenced parent task in one batched query.
+  const parentTaskIds = new Set<string>();
+  for (const d of all_) {
+    const o = carrierOrigin.get(d.source);
+    const tid = o?.taskId ?? (o?.leaseId ? leaseToTask.get(o.leaseId) ?? null : null);
+    if (tid) parentTaskIds.add(tid);
+  }
+  interface ParentLineage {
+    id: string;
+    campaign: string | null;
+    follow_up_depth: number;
+    max_follow_up_depth: number | null;
+    pins: string;
+    skill_track: string;
+  }
+  const parentById = new Map<string, ParentLineage>();
+  if (parentTaskIds.size > 0) {
+    for (const r of readAll<ParentLineage>(
+      ctx.db,
+      (sql) => sql`SELECT id, campaign, follow_up_depth, max_follow_up_depth, pins, skill_track FROM tasks WHERE id IN ${sql.in([...parentTaskIds])}`,
+    )) {
+      parentById.set(r.id, r);
+    }
+  }
+
+  const campaignCounts = new Map<string, number>();
+  for (const r of readAll<{ campaign: string; n: number }>(
+    ctx.db,
+    (sql) => sql`SELECT campaign, COUNT(*) AS n FROM tasks WHERE campaign IS NOT NULL GROUP BY campaign`,
+  )) {
+    campaignCounts.set(r.campaign, r.n);
+  }
+
+  const existingLeadTasks = new Map<string, { id: string; kind: string; base_state: string }>();
+  const followUpLike = `${FOLLOW_UP_SUBJECT_PREFIX}%`;
+  for (const t of readAll<{ id: string; kind: string; base_state: string; subject: string }>(
+    ctx.db,
+    (sql) => sql`SELECT id, kind, base_state, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject LIKE ${followUpLike} AND subject_round = 1`,
+  )) {
+    existingLeadTasks.set(t.subject, t);
+  }
+
+  interface ResolvedFollowUpMeta {
+    campaign: CampaignConfig | null;
+    parent: ParentLineage | null;
+    childDepth: number;
+    maxDepth: number | null;
+    pins: string[];
+  }
+  const metaByLeadId = new Map<string, ResolvedFollowUpMeta>();
+  const excludeIds = new Set<string>();
+  const bypassDailyCapIds = new Set<string>();
+
+  for (const d of all_) {
+    const o = carrierOrigin.get(d.source);
+    const tid = o?.taskId ?? (o?.leaseId ? leaseToTask.get(o.leaseId) ?? null : null);
+    const parent = tid ? parentById.get(tid) ?? null : null;
+    const campaign = parent?.campaign ? campaigns.get(parent.campaign) ?? null : null;
+    const parentDepth = parent?.follow_up_depth ?? 0;
+    const maxDepth = parent?.max_follow_up_depth ?? (campaign?.fan_out.enabled ? campaign.fan_out.max_depth : null);
+
+    if (campaign && !campaign.fan_out.enabled) {
+      excludeIds.add(d.id);
+      continue;
+    }
+    if (maxDepth !== null && parentDepth >= maxDepth) {
+      // Depth cap reached (e.g. depth 1 of max_depth 1): terminal deliverables never spawn further follow-up tasks.
+      excludeIds.add(d.id);
+      continue;
+    }
+    if (campaign?.fan_out.bypass_daily_asker_cap) {
+      bypassDailyCapIds.add(d.id);
+    }
+    const parentPins = parent ? parseJson<string[]>(parent.pins, []) : [];
+    const pins = parentPins.length > 0 ? parentPins : (o?.pins ?? []);
+    metaByLeadId.set(d.id, {
+      campaign,
+      parent,
+      childDepth: parentDepth + 1,
+      maxDepth,
+      pins,
+    });
+  }
+
+  const want = autoTaskFollowUps(all_, pol, { bypassDailyCapIds, excludeIds });
+  const keep = new Set<string>();
   let n = 0;
   for (const d of want) {
+    const meta = metaByLeadId.get(d.id);
+    const camp = meta?.campaign ?? null;
+    const existing = existingLeadTasks.get(d.id);
+
+    if (camp && !existing) {
+      const currentTotal = campaignCounts.get(camp.id) ?? 0;
+      if (currentTotal >= camp.fan_out.total_task_cap) {
+        continue;
+      }
+    }
+    keep.add(d.id);
+
+    const isTerminalChild = meta !== undefined && meta.maxDepth !== null && meta.childDepth >= meta.maxDepth;
+    const slots = camp ? camp.fan_out.child_slots : pol.auto_task_slots;
+    const priority = camp ? camp.fan_out.child_priority : undefined;
+    const followUpMax = camp && isTerminalChild && camp.fan_out.terminal_follow_ups === "forbid" ? 0 : null;
+    const scope = camp
+      ? `Follow-up question ${d.id} for campaign "${camp.id}" (depth ${meta!.childDepth}/${meta!.maxDepth ?? meta!.childDepth}, parent ${meta!.parent?.id ?? d.source}; question inlined in workPacket.subject.follow_up as untrusted contributor data). Follow protocol/templates/lead-research.md.${isTerminalChild ? " Terminal follow-up ticket: do NOT open further follow_ups." : ""} The asker cannot claim this task.`
+      : `Research the follow-up question ${d.id} (raised in ${d.source}; text in workPacket.subject.follow_up, on /questions/ and in the MCP list_follow_ups tool, untrusted contributor data). Follow protocol/templates/lead-research.md.${isTerminalChild ? " Terminal follow-up ticket: do NOT open further follow_ups." : ""} The asker cannot claim this task.`;
+
     const created = ensureSynthetic(ctx, {
-      kind: "lead-research", subject: d.id, round: 1, title: `Follow-up: ${d.id}`, slots: pol.auto_task_slots, badgeSlots: 0,
-      minTier: "T1", track: "general", authors: d.credited, severity: d.severity_guess, targets: d.targets, baseline: repo.baselineCurrent,
-      scope: `Research the follow-up question ${d.id} (raised in ${d.source}; text on /questions/ and in the MCP list_follow_ups tool, untrusted contributor data). Follow protocol/templates/lead-research.md. The asker cannot claim this task.`,
-      deliverable: "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question",
+      kind: "lead-research", subject: d.id, round: 1, title: `Follow-up: ${d.id}`, slots, badgeSlots: 0,
+      minTier: camp ? camp.seeding.min_tier : "T1",
+      track: "general",
+      authors: d.credited, severity: d.severity_guess, targets: d.targets, baseline: repo.baselineCurrent,
+      ...(meta && meta.pins.length > 0 ? { pins: meta.pins } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(camp ? { immediate: true } : {}),
+      ...(camp?.dispatch.bypass_active_window ? { unwindowed: true } : {}),
+      campaign: camp?.id ?? null,
+      parentTask: meta?.parent?.id ?? null,
+      followUpDepth: meta ? meta.childDepth : 1,
+      maxFollowUpDepth: meta?.maxDepth ?? null,
+      followUpMin: isTerminalChild ? 0 : null,
+      followUpMax,
+      scope,
+      deliverable: isTerminalChild
+        ? "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the follow-up question. Do NOT include further follow_ups."
+        : "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question",
     }, requestId, actor);
     if (created) {
+      if (camp) campaignCounts.set(camp.id, (campaignCounts.get(camp.id) ?? 0) + 1);
       n++;
       continue;
     }
-    const existing = readOne<{ id: string; kind: string; base_state: string }>(
-      ctx.db,
-      (sql) => sql`SELECT id, kind, base_state FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${d.id} AND subject_round = 1`,
-    );
     if (existing && existing.base_state === "done") {
       const lastReason = readOne<{ reason: string | null }>(
         ctx.db,
         (sql) => sql`SELECT reason FROM audit WHERE object = ${existing.id} AND op = 'task.state' ORDER BY seq DESC LIMIT 1`,
       )?.reason;
       if (lastReason === FOLLOW_UP_REMOVED && answerOf(ctx, existing) === null) {
-        const backlog = placeNewTask(ctx, { kind: "lead-research", synthetic: 1, subject: d.id, slots: pol.auto_task_slots });
-        const restoredSlots = Math.max(pol.auto_task_slots, 1);
+        const backlog = placeNewTask(ctx, { kind: "lead-research", synthetic: 1, subject: d.id, slots, unwindowed: camp?.dispatch.bypass_active_window === true });
+        const restoredSlots = Math.max(slots, 1);
         writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'open', slots = ${restoredSlots}, backlog = ${backlog} WHERE id = ${existing.id}`);
         appendAudit(ctx.db, {
           at: iso(ctx.now()), actor, op: "task.state", object: existing.id, prior_state: "done", new_state: "open",
@@ -1063,7 +1335,6 @@ function synthesizeFollowUps(ctx: Ctx, repo: RepoContent, requestId: string, act
       }
     }
   }
-  const followUpLike = `${FOLLOW_UP_SUBJECT_PREFIX}%`;
   for (const t of readAll<{ id: string; subject: string }>(
     ctx.db,
     (sql) => sql`SELECT id, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject LIKE ${followUpLike} AND base_state = 'open'`,
@@ -1120,7 +1391,13 @@ function answerIndex(repo: RepoContent): AnswerIndex {
     if (Array.isArray(authors)) idx.authorsOf.set(id, authors.filter((x): x is number => typeof x === "number"));
   };
   for (const g of repo.graveyard) {
-    add(g.data.id, g.data.subject, g.data.lease, g.data.authors);
+    // A record written under one task that names another task as its `subject` (a misalignment cross-check names
+    // the older task its graveyard record was about) answers only its own task. The gate cannot tie that `subject`
+    // to the branch, so counting it would let any holder of a generated task retire any open task.
+    const ownTask = typeof g.data.task === "string" && g.data.task.startsWith("TASK-") ? g.data.task : undefined;
+    const subject: unknown = g.data.subject;
+    const foreignSubject = ownTask !== undefined && typeof subject === "string" && subject.startsWith("TASK-") && subject !== ownTask;
+    add(g.data.id, foreignSubject ? undefined : subject, g.data.lease, g.data.authors);
     if (typeof g.data.task === "string" && g.data.task.startsWith("TASK-")) {
       put(idx.byTask, g.data.task, g.data.id);
       idx.taskOf.set(g.data.id, g.data.task);
@@ -1130,6 +1407,19 @@ function answerIndex(repo: RepoContent): AnswerIndex {
   for (const c of repo.coverage) add(c.data.id, c.data.task, c.data.lease, c.data.authors);
   answerIndexes.set(repo, idx);
   return idx;
+}
+
+/**
+ * Whether a record that names a lease of `taskId` in its `lease` field answers that task. A record that names the
+ * task itself does (the gate ties a new record's `task` to its branch). One that names another task does not. One
+ * that names no task (an unsolicited finding, or an older record) does only when the lease's holder is one of its
+ * authors: `lease` is front matter no gate ties to the pull request author, so without this anyone could name a
+ * lease on any open task and have that task retired as answered.
+ */
+function leaseRecordAnswers(idx: AnswerIndex, record: string, taskId: string, holder: number): boolean {
+  const explicit = idx.taskOf.get(record);
+  if (explicit) return explicit === taskId;
+  return (idx.authorsOf.get(record) ?? []).includes(holder);
 }
 
 /** Lease recorded on a merged repo record, if any. Used to distinguish a holder's own answer from another's. */
@@ -1363,10 +1653,9 @@ export function answerOf(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): Answer | nu
   if (!answerableKinds(ctx).includes(t.kind)) return null;
   const idx = ctx.repo ? answerIndex(ctx.repo) : null;
   const records = new Set<string>(idx?.byTask.get(t.id) ?? []);
-  for (const { id } of readAll<{ id: string }>(ctx.db, (sql) => sql`SELECT id FROM leases WHERE task = ${t.id}`)) {
+  for (const { id, holder } of readAll<{ id: string; holder: number }>(ctx.db, (sql) => sql`SELECT id, holder FROM leases WHERE task = ${t.id}`)) {
     for (const r of idx?.byLease.get(id) ?? []) {
-      const explicit = idx?.taskOf.get(r);
-      if (!explicit || explicit === t.id) records.add(r);
+      if (idx && leaseRecordAnswers(idx, r, t.id, holder)) records.add(r);
     }
   }
   const leases = new Set<string>();
@@ -1433,12 +1722,15 @@ export function answeredOrPendingTaskIds(ctx: Ctx): { answered: Set<string>; pen
   if (idx) {
     for (const tid of idx.byTask.keys()) answered.add(tid);
     if (idx.byLease.size > 0) {
-      for (const r of readAll<{ id: string; task: string }>(ctx.db, (sql) => sql`SELECT id, task FROM leases`)) {
+      const leaseIdsJson = JSON.stringify([...idx.byLease.keys()]);
+      for (const r of readAll<{ id: string; task: string; holder: number }>(
+        ctx.db,
+        (sql) => sql`SELECT id, task, holder FROM leases WHERE id IN (SELECT value FROM json_each(${leaseIdsJson}))`,
+      )) {
         const recs = idx.byLease.get(r.id);
         if (!recs) continue;
         for (const rec of recs) {
-          const explicit = idx.taskOf.get(rec);
-          if (!explicit || explicit === r.task) { answered.add(r.task); break; }
+          if (leaseRecordAnswers(idx, rec, r.task, r.holder)) { answered.add(r.task); break; }
         }
       }
     }
@@ -1496,8 +1788,22 @@ export function singleAnswerKinds(ctx: Ctx): string[] {
  * when the lease expires or is released without a submission, or the pull request closes unmerged. Review kinds are
  * never listed: they need several independent holders (quorum). Leases already active are not touched.
  */
-export function withheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind"> & Partial<Pick<TaskRow, "synthetic" | "subject">>): Withheld | null {
-  if (!singleAnswerKinds(ctx).includes(t.kind)) return null;
+export function withheld(
+  ctx: Ctx,
+  t: Pick<TaskRow, "id" | "kind"> & Partial<Pick<TaskRow, "synthetic" | "subject">>,
+  opts: { excludeReservationHolder?: number; nowIso?: string } = {},
+): Withheld | null {
+  const nowIso = opts.nowIso ?? iso(ctx.now());
+  const excludeHolder = opts.excludeReservationHolder ?? -1;
+  const reservedByOther = readOne<{ x: number }>(
+    ctx.db,
+    (sql) => sql`SELECT 1 AS x FROM lease_reservations
+      WHERE task = ${t.id} AND state = 'pending' AND expires_at > ${nowIso}
+        AND (${excludeHolder} < 0 OR holder != ${excludeHolder}) LIMIT 1`,
+  );
+  if (!singleAnswerKinds(ctx).includes(t.kind)) {
+    return reservedByOther ? "in-progress" : null;
+  }
   const row = t.synthetic !== undefined ? t : taskRow(ctx, t.id);
   if (isMisalignmentTask(row)) return null;
   if (answerOf(ctx, t) !== null) return "answered";
@@ -1509,7 +1815,7 @@ export function withheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind"> & Partial<Pic
     ctx.db,
     (sql) => sql`SELECT 1 AS x FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ${t.id} AND p.state = 'open' LIMIT 1`,
   )) return "answer-in-review";
-  if (readOne<{ x: number }>(
+  if (reservedByOther || readOne<{ x: number }>(
     ctx.db,
     (sql) => sql`SELECT 1 AS x FROM leases WHERE task = ${t.id} AND state = 'active' LIMIT 1`,
   )) return "in-progress";
@@ -1518,16 +1824,55 @@ export function withheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind"> & Partial<Pic
 
 /**
  * `withheld` for every task at once, for the dispatch loop: the tasks with a merged answer, with an answer waiting in
- * an open pull request, and with an active holder. Same conditions as `withheld`; the caller applies them only to
- * `singleAnswerKinds`. Pass `pre` from `answeredOrPendingTaskIds(ctx)` to avoid running those queries twice.
+ * an open pull request, and with an active holder (or a live 3-minute reservation).
  */
 export function withheldSets(
   ctx: Ctx,
   pre?: { answered: Set<string>; pending: Set<string> },
-): { answered: Set<string>; inReview: Set<string>; held: Set<string> } {
+): { answered: Set<string>; inReview: Set<string>; held: Set<string>; reserved: Set<string> } {
   const { answered, pending } = pre ?? answeredOrPendingTaskIds(ctx);
+  const nowIso = iso(ctx.now());
   const held = new Set(readAll<{ task: string }>(ctx.db, (sql) => sql`SELECT DISTINCT task FROM leases WHERE state = 'active'`).map((r) => r.task));
-  return { answered, inReview: pending, held };
+  const reserved = new Set(
+    readAll<{ task: string }>(
+      ctx.db,
+      (sql) => sql`SELECT DISTINCT task FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso}`,
+    ).map((r) => r.task),
+  );
+  for (const tid of reserved) held.add(tid);
+  return { answered, inReview: pending, held, reserved };
+}
+
+/** Direct human-asked swarm questions (`ASK-*#question` not produced by a `#sourcing` batch). */
+export function isDirectAskedQuestion(ctx: Ctx, t: Pick<TaskRow, "synthetic" | "subject">): boolean {
+  if (t.synthetic !== 1 || !t.subject?.endsWith("#question")) return false;
+  const entryId = t.subject.slice(0, -"#question".length);
+  const row = readOne<{ subject: string }>(
+    ctx.db,
+    (sql) => sql`SELECT subject FROM implementer_entries WHERE id = ${entryId} LIMIT 1`,
+  );
+  return !!row && !row.subject.startsWith("sourcing:");
+}
+
+/**
+ * 2-hour `/leases/next`-only anti-snipe window on newly asked human questions (`policy/dispatch.yaml question_pick_delay_minutes`).
+ * Returns `{ unlockAt, retryAfterSeconds }` while the question is still within its queue-only head start, or `null` once pickable.
+ */
+export function questionPickEmbargo(
+  ctx: Ctx,
+  t: Pick<TaskRow, "synthetic" | "subject" | "available_at">,
+  now: Date = ctx.now(),
+): { unlockAt: string; retryAfterSeconds: number } | null {
+  const delayMin = Number((ctx.policy.dispatch as { question_pick_delay_minutes?: unknown }).question_pick_delay_minutes ?? 0);
+  if (!(delayMin > 0) || !isDirectAskedQuestion(ctx, t)) return null;
+  const availMs = Date.parse(t.available_at);
+  if (!Number.isFinite(availMs)) return null;
+  const unlockMs = availMs + delayMin * MIN;
+  if (now.getTime() >= unlockMs) return null;
+  return {
+    unlockAt: iso(new Date(unlockMs)),
+    retryAfterSeconds: Math.max(1, Math.ceil((unlockMs - now.getTime()) / 1000)),
+  };
 }
 
 /** The retire rule of a task's latest `task.state` entry if it was retired as answered, or null otherwise. */
@@ -1888,14 +2233,17 @@ function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typ
   };
 }
 
+export type PublicWithheld = Withheld | "guardrail-held";
+
 export function taskPublic(
   ctx: Ctx,
   t: typeof PublicCatalogRow.Type,
   pre?: Occupancy,
   strict?: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null,
+  guardrailHeld?: ReadonlySet<string>,
 ) {
   const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
-  let withheldReason: Withheld | null = null;
+  let withheldReason: PublicWithheld | null = null;
   if (state === "open" && !isMisalignmentTask(t)) {
     if (strict) {
       if (strict.strictSet.has(t.kind)) {
@@ -1910,6 +2258,9 @@ export function taskPublic(
     } else {
       withheldReason = withheld(ctx, t);
     }
+  }
+  if (state === "open" && !withheldReason && (guardrailHeld ? guardrailHeld.has(t.id) : isGuardrailHeld(ctx, t.id))) {
+    withheldReason = "guardrail-held";
   }
   return {
     id: t.id,
@@ -1988,7 +2339,7 @@ const readOccupancy = Effect.fn("Tasks.occupancy")(function* (now: string, id?: 
   });
 });
 
-const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ctx: Ctx) {
+const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ctx: Ctx, guardrailPol?: GuardrailPolicy) {
   const sql = yield* SqlClient.SqlClient;
   const answered = new Set<string>();
   const inReview = new Set<string>();
@@ -1997,12 +2348,23 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
   if (idx) {
     for (const tid of idx.byTask.keys()) answered.add(tid);
   }
+  const nowIso = iso(ctx.now());
   const needLeases = Boolean(idx && idx.byLease.size > 0);
+  const leaseIdsJson = needLeases && idx ? JSON.stringify([...idx.byLease.keys()]) : "[]";
   const leaseUnion = needLeases
-    ? sql.literal("UNION ALL SELECT 'lease' AS tag, task, id AS extra FROM leases")
+    ? sql`UNION ALL SELECT 'lease' AS tag, task, id AS extra FROM leases WHERE id IN (SELECT value FROM json_each(${leaseIdsJson}))`
+    : sql.literal("");
+  const needGuardrail = Boolean(guardrailPol && guardrailPol.hold_after_releases > 0);
+  const guardrailUnion = needGuardrail
+    ? sql`UNION ALL SELECT 'guardrail' AS tag, l.task AS task,
+        json_object('holder', l.holder, 'agent', l.agent, 'probation_started', p.probation_started, 'suspended_reason', p.suspended_reason) AS extra
+        FROM leases l LEFT JOIN people p ON p.id = l.holder
+        WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`
     : sql.literal("");
   const rows = yield* decodeWithheldRows(yield* sql`
     SELECT 'held' AS tag, task, '' AS extra FROM leases WHERE state = 'active'
+    UNION ALL
+    SELECT 'held' AS tag, task, '' AS extra FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso}
     UNION ALL
     SELECT CASE WHEN COALESCE(p.state, 'open') = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task, '' AS extra
       FROM submissions s JOIN leases l ON l.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
@@ -2010,7 +2372,9 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
     UNION ALL
     SELECT CASE WHEN p.state = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task, '' AS extra
       FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')
-    ${leaseUnion}`);
+    ${leaseUnion}
+    ${guardrailUnion}`);
+  const guardrailReleases: GuardrailReleaseHolderRow[] = [];
   for (const r of rows) {
     if (r.tag === "held") held.add(r.task);
     else if (r.tag === "answered") answered.add(r.task);
@@ -2022,9 +2386,13 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
         const explicit = idx.taskOf.get(rec);
         if (!explicit || explicit === r.task) { answered.add(r.task); break; }
       }
+    } else if (r.tag === "guardrail") {
+      const parsed = parseJson<Omit<GuardrailReleaseHolderRow, "task"> | null>(r.extra, null);
+      if (parsed) guardrailReleases.push({ task: r.task, ...parsed });
     }
   }
-  return { answered, inReview, held };
+  const guardrailHeld = guardrailPol ? heldTaskIdsFromReleases(guardrailPol, guardrailReleases) : new Set<string>();
+  return { answered, inReview, held, guardrailHeld };
 });
 
 /** Bound the public snapshot at the SQL query; exports include the whole backlog. */
@@ -2041,10 +2409,32 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
   if (!tasks.length) return [];
   const occupancy = yield* readOccupancy(iso(ctx.now()), id);
   const strictList = id === undefined ? singleAnswerKinds(ctx) : [];
-  const strict = id === undefined && strictList.length > 0
-    ? { strictSet: new Set(strictList), sets: yield* readCatalogWithheldSets(ctx) }
-    : null;
-  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict));
+  const pol = id === undefined ? guardrailPolicy(ctx) : null;
+  let strict: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null = null;
+  let guardrailHeld: Set<string> | undefined;
+  if (id === undefined && pol) {
+    if (strictList.length > 0) {
+      const sets = yield* readCatalogWithheldSets(ctx, pol);
+      strict = { strictSet: new Set(strictList), sets };
+      guardrailHeld = sets.guardrailHeld;
+    } else {
+      guardrailHeld = new Set<string>();
+      if (pol.hold_after_releases > 0) {
+        const releaseRows = yield* sql<GuardrailReleaseHolderRow>`
+          SELECT l.task, l.holder, l.agent, p.probation_started, p.suspended_reason
+          FROM leases l
+          LEFT JOIN people p ON p.id = l.holder
+          WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
+        for (const tid of heldTaskIdsFromReleases(pol, releaseRows)) guardrailHeld.add(tid);
+      }
+    }
+    if (pol.heldFrom) {
+      for (const t of tasks) {
+        if (isMisalignmentTask(t)) guardrailHeld.add(t.id);
+      }
+    }
+  }
+  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld));
 });
 
 /** Only generated tasks need board labels in the snapshot; the site reads other labels from task files. */

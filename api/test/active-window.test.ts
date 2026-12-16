@@ -19,9 +19,11 @@ import { AGENT, FIXTURE, POLICY, makeEnv, type TestEnv } from "./helpers.ts";
 const j = async (r: Response) => (await r.json()) as any;
 
 /** The shared test policy with a small window: five on offer, refill below three. */
-function windowOn(over: Record<string, unknown> = {}): Policy {
+function windowOn(over: Record<string, unknown> = {}, dispatchOver: Record<string, unknown> = {}): Policy {
   const p = structuredClone(POLICY) as Policy;
+  (p.dispatch as Record<string, unknown>).allow_backlog_claim = false;
   (p.dispatch as Record<string, unknown>).active_window = { enabled: true, size: 5, refill_below: 3, kinds: ["lead-research"], check_interval_seconds: 15, ...over };
+  Object.assign(p.dispatch, dispatchOver);
   return p;
 }
 const windowOff = (): Policy => windowOn({ enabled: false });
@@ -100,13 +102,13 @@ async function take(env: TestEnv, n: number, firstPerson: number): Promise<strin
 }
 
 describe("the repository policy (dispatch-7)", () => {
-  it("ships the window on: 500 on offer, refill below 300, lead-research only", () => {
+  it("ships the window on: 5000 on offer, refill below 500, lead-research only", () => {
     expect(POLICY.dispatch).toMatchObject({
-      version: "dispatch-12",
+      version: "dispatch-14",
       active_window: {
         enabled: true,
-        size: 500,
-        refill_below: 300,
+        size: 5000,
+        refill_below: 500,
         kinds: ["lead-research"],
         check_interval_seconds: 15,
         stratum_weights: { "core-protocol": 50, "core-consensus": 22, "core-node": 18, "auxiliary-apps": 10 },
@@ -170,7 +172,7 @@ describe("the dispatcher reads active tasks only", () => {
 });
 
 describe("claiming a backlog task by name", () => {
-  it("is refused with a clear reason, and works once the task is promoted", async () => {
+  it("atomically promotes on claim by default (dispatch-13), and refuses with a clear reason when allow_backlog_claim is off", async () => {
     const env = makeEnv({ policy: windowOn() });
     clear(env);
     for (let n = 1; n <= 5; n++) question(env, n);
@@ -187,6 +189,16 @@ describe("claiming a backlog task by name", () => {
     for (let i = 0; i < 3; i++) expect((await claim(env, await contributor(env, 9_700_021 + i), tid(1 + i))).status).toBe(200);
     expect(check(env).promoted).toEqual([waiting]);
     expect((await claim(env, token, waiting)).status).toBe(200);
+
+    // With shipped allow_backlog_claim: true, claiming a backlog task while the active window is full promotes that single row atomically in BEGIN IMMEDIATE.
+    const envOn = makeEnv({ policy: windowOn({}, { allow_backlog_claim: true }) });
+    clear(envOn);
+    for (let n = 1; n <= 5; n++) question(envOn, n);
+    const backlogged = question(envOn, 99, { backlog: 1 });
+    const claimRes = await claim(envOn, await contributor(envOn, 9_700_099), backlogged);
+    expect(claimRes.status).toBe(200);
+    expect(taskRow(envOn.ctx, backlogged)?.backlog).toBe(0);
+    expect(audit(envOn.ctx.db, WINDOW_PROMOTE)).toMatchObject([{ reason: "claim-by-id", data: { tasks: [backlogged] } }]);
   });
 });
 
@@ -542,10 +554,10 @@ describe("scale: 12,000 open questions", () => {
   };
 
   it("bounds the task rows one next-task call reads by the window, not by the queue", async () => {
-    const on = makeEnv(); // the shipped policy: 500 on offer, refill below 300
+    const on = makeEnv(); // the shipped policy: 5,000 on offer, refill below 500
     fill(on, 12_000);
-    expect(check(on)).toMatchObject({ on_offer: 12_000, demoted: 11_500 });
-    expect(statusObject(on.ctx).task_window).toMatchObject({ on_offer: 500, active: 500, backlog: 11_500 });
+    expect(check(on)).toMatchObject({ on_offer: 12_000, demoted: 7_000 });
+    expect(statusObject(on.ctx).task_window).toMatchObject({ on_offer: 5_000, active: 5_000, backlog: 7_000 });
     const withWindow = await nextTaskRows(on, 9_700_200);
 
     const offPolicy = structuredClone(POLICY) as Policy;
@@ -557,9 +569,9 @@ describe("scale: 12,000 open questions", () => {
     // Without the window the dispatcher is handed every open task on every call.
     expect(without.dispatch).toBe(12_000);
     expect(without.rows).toBeGreaterThanOrEqual(12_000);
-    // With it: the 500 active rows for the dispatcher, and at most as many again for the window's own check.
-    expect(withWindow.dispatch).toBe(500);
-    expect(withWindow.rows).toBeLessThanOrEqual(2 * 500 + 10);
+    // With it: the 5,000 active rows for the dispatcher, and at most as many again for the window's own check.
+    expect(withWindow.dispatch).toBe(5_000);
+    expect(withWindow.rows).toBeLessThanOrEqual(2 * 5_000 + 10);
     // The number of statements does not depend on the queue either.
     expect(withWindow.statements).toBeLessThanOrEqual(without.statements + 5);
     console.info(`next-task at 12,000 open questions: task rows read ${without.rows} without the window, ${withWindow.rows} with it; dispatcher rows ${without.dispatch} -> ${withWindow.dispatch}; statements ${without.statements} -> ${withWindow.statements}`);
@@ -570,7 +582,7 @@ describe("scale: 12,000 open questions", () => {
     check(larger);
     const twice = await nextTaskRows(larger, 9_700_202);
     expect(twice.rows).toBe(withWindow.rows);
-    expect(twice.dispatch).toBe(500);
+    expect(twice.dispatch).toBe(5_000);
   });
 
   it("the snapshot at 12,000 open questions lists the active ones", () => {
@@ -578,8 +590,8 @@ describe("scale: 12,000 open questions", () => {
     fill(env, 12_000);
     check(env);
     const snap = buildSnapshot(env.ctx);
-    expect(snap.tasks.filter((t) => t.state === "open" && t.id.startsWith("TASK-")).length).toBe(500);
-    expect(snap.tasks.length).toBeLessThan(600);
-    expect(snap.status.task_window).toMatchObject({ backlog: 11_500 });
+    expect(snap.tasks.filter((t) => t.state === "open" && t.id.startsWith("TASK-")).length).toBe(5_000);
+    expect(snap.tasks.length).toBeLessThan(5_100);
+    expect(snap.status.task_window).toMatchObject({ backlog: 7_000 });
   });
 });

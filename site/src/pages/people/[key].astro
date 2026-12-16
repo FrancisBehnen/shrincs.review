@@ -12,12 +12,14 @@ import StateLabel from "../../components/StateLabel.astro";
 import SnapshotNote from "../../components/SnapshotNote.astro";
 import Time from "../../components/Time.astro";
 import {
-  agentsOf, allPeopleIds, askedQuestions, findings, findingsOfQuestion, formatPoints, nodeIndex, personInfo, pointsOf, repo, reviewMatch, snapshot, snapshotTime,
+  agentsOf, allPeopleIds, askedQuestions, findingsByPerson, findingsOfQuestion, formatPoints, ledgerEntriesOf, otherWorkOf, personInfo, pointsOf, repo, reviewMatch, snapshot, snapshotTime,
 } from "../../lib/data.ts";
 import { githubUser, repoUrl } from "../../lib/config.ts";
+import { isPrimaryShard, isSampledBuild, samplePages } from "../../lib/route-partition.ts";
 const issueUrl = (n: number) => `${repoUrl()}/issues/${n}`;
 
 export const getStaticPaths = (() => {
+  if (!isPrimaryShard()) return [];
   const out: { params: { key: string }; props: { id: number; redirect: string | null } }[] = [];
   for (const [id, key] of profileKeys(allPeopleIds().map(personInfo))) {
     out.push({ params: { key }, props: { id, redirect: null } });
@@ -25,32 +27,32 @@ export const getStaticPaths = (() => {
       out.push({ params: { key: `u${id}` }, props: { id, redirect: `/people/${key}/` } });
     }
   }
-  return out;
+  return isSampledBuild ? samplePages(out) : out;
 }) satisfies GetStaticPaths;
 
 const { id, redirect } = Astro.props as { id: number; redirect: string | null };
 const p = personInfo(id);
 const login = p.login ?? `u${id}`;
-const file = repo.people.find((f) => f.path.endsWith(`/u${id}.md`));
-const badges = repo.governance.badges.filter((b) => b.id === id);
-const maint = repo.governance.maintainers.find((m) => m.id === id);
-const conflicts = repo.governance.conflicts.filter((c) => c.id === id);
-const myFindings = findings.filter((f) => f.authors.includes(id));
-const myReviews = reviewsBy(id);
-const otherWork = [...nodeIndex.values()].filter((n) => n.authors.includes(id) && !/^(FND|REV)-/.test(n.id));
-const ledger = snapshot.ledger.filter((e) => e.person === id).sort((a, b) => b.seq - a.seq);
-const leases = snapshot.leases.filter((l) => l.holder === id && l.state === "active");
+const file = redirect ? undefined : repo.people.find((f) => f.path.endsWith(`/u${id}.md`));
+const badges = redirect ? [] : repo.governance.badges.filter((b) => b.id === id);
+const maint = redirect ? undefined : repo.governance.maintainers.find((m) => m.id === id);
+const conflicts = redirect ? [] : repo.governance.conflicts.filter((c) => c.id === id);
+const myFindings = redirect ? [] : findingsByPerson(id);
+const myReviews = redirect ? [] : reviewsBy(id);
+const otherWork = redirect ? [] : otherWorkOf(id);
+const ledger = redirect ? [] : [...ledgerEntriesOf(id)].sort((a, b) => b.seq - a.seq);
+const leases = redirect ? [] : snapshot.leases.filter((l) => l.holder === id && l.state === "active");
 // ADR 0041: questions this person put to the swarm, with the findings written under each question's task.
-const askedSwarm = askedQuestions.filter((x) => x.q.asker === id).map((x) => ({ x, answers: findingsOfQuestion(x.q.task) }));
+const askedSwarm = redirect ? [] : askedQuestions.filter((x) => x.q.asker === id).map((x) => ({ x, answers: findingsOfQuestion(x.q.task) }));
 // Throughput profile (ADR 0020): the API's view when the snapshot has one, else the governance file at snapshot time.
 const tpLive = snapshot.people.find((x) => x.id === id)?.throughput ?? null;
 const tpGrant = (repo.governance.throughput ?? []).find((t) => t.id === id);
 const tpDay = (snapshotTime || "1970-01-01").slice(0, 10);
 const day = (iso: string) => iso.slice(0, 10);
 const tp = tpLive
-  ? { state: "active" as const, profile: tpLive.profile, expires: day(tpLive.expires), temporary: tpLive.source === "control", grant: null }
+  ? { state: "active" as const, profile: tpLive.profile, expires: day(tpLive.expires), temporary: tpLive.source === "control", earned: tpLive.source === "earned", grant: null }
   : tpGrant && day(tpGrant.granted_at) <= tpDay
-    ? { state: day(tpGrant.expires) > tpDay ? ("active" as const) : ("expired" as const), profile: tpGrant.profile, expires: day(tpGrant.expires), temporary: false, grant: tpGrant }
+    ? { state: day(tpGrant.expires) > tpDay ? ("active" as const) : ("expired" as const), profile: tpGrant.profile, expires: day(tpGrant.expires), temporary: false, earned: false, grant: tpGrant }
     : null;
 ---
 {redirect ? (
@@ -84,7 +86,7 @@ const tp = tpLive
     <div><dt>Throughput profile</dt><dd data-throughput>
       {tp === null ? "None"
         : tp.state === "expired" ? <>None ({tp.profile} expired <Time iso={tp.expires} />)</>
-        : <>{tp.profile}, expires <Time iso={tp.expires} />{tp.temporary && " (temporary maintainer grant)"}{tp.grant && <> (granted <Time iso={day(tp.grant.granted_at)} /> by {tp.grant.granted_by}: {tp.grant.reason})</>} (higher capacity limits only; no effect on review, points or eligibility)</>}
+        : <>{tp.profile}, expires <Time iso={tp.expires} />{tp.temporary && " (temporary maintainer grant)"}{tp.earned && " (automatically earned from reputation and productive clip)"}{tp.grant && <> (granted <Time iso={day(tp.grant.granted_at)} /> by {tp.grant.granted_by}: {tp.grant.reason})</>} (higher capacity limits only; no effect on review, points or eligibility)</>}
     </dd></div>
     <div><dt>Points</dt><dd data-points><span class="mono">{formatPoints(pointsOf(id))}</span> (sum of ledger entries)</dd></div>
     <div><dt>Declared agents and models</dt><dd>{agentsOf(id).length ? <span class="mono">{agentsOf(id).join("; ")}</span> : "None declared"}</dd></div>

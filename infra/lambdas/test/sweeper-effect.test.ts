@@ -1,5 +1,5 @@
 // Effect-level tests for sweeper archive scoped cleanup, port adapters, Clock deadline, and handler orchestration.
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -24,12 +24,8 @@ import {
   loadMainArchiveEffect,
   makeSweeperHandler,
   makeSweeperHandlerEffect,
+  type ScratchFs,
 } from "../sweeper/main.ts";
-
-vi.mock("node:fs", async (original) => {
-  const fs = await original<typeof import("node:fs")>();
-  return { ...fs, rmSync: vi.fn(fs.rmSync) };
-});
 
 const REPO = "shrincsnet/shrincs.review";
 const GH = "https://github.test";
@@ -51,11 +47,13 @@ function runWithTestClock<A, E>(effect: Effect.Effect<A, E>) {
 
 function makeScratchDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "sweeper-effect-"));
-  onTestFinished(() => {
-    vi.mocked(rmSync).mockReset();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/** Real node:fs calls behind a spy, passed to the loader instead of mocking the module. */
+function spyFs() {
+  return { mkdirSync, rmSync: vi.fn<ScratchFs["rmSync"]>(rmSync) };
 }
 
 function makeGh(fetchFn: ReturnType<typeof fakeFetch>, maxRetries = 0) {
@@ -113,9 +111,10 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
       const scratchDir = makeScratchDir();
       const f = fakeFetch(() => new Response("not-gzip", { status: 200 }));
       const gh = makeGh(f);
-      vi.mocked(rmSync).mockImplementationOnce(() => { throw cleanupErr; });
+      const fs = spyFs();
+      fs.rmSync.mockImplementationOnce(() => { throw cleanupErr; });
 
-      const exit = await Effect.runPromiseExit(loadMainArchiveEffect(gh, SHA, scratchDir));
+      const exit = await Effect.runPromiseExit(loadMainArchiveEffect(gh, SHA, scratchDir, fs));
       expect(Exit.isFailure(exit)).toBe(true);
       if (Exit.isFailure(exit)) {
         expect(Cause.squash(exit.cause)).toBe(cleanupErr);
@@ -141,14 +140,14 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
       fetch: fetchFn,
       maxRetries: 0,
     });
-    const realRmSync = rmSync;
-    vi.mocked(rmSync).mockImplementationOnce((path, options) => {
+    const fs = spyFs();
+    fs.rmSync.mockImplementationOnce((path, options) => {
       events.push("rmSync");
-      realRmSync(path, options);
+      rmSync(path, options);
     });
 
     await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir));
+      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir, fs));
       yield* started.await;
       expect(readdirSync(scratchDir)).toEqual([expect.stringMatching(`^sweeper-${SHA}-`)]);
 
@@ -213,14 +212,14 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
 
     const gh = makeGh(fakeFetch());
     const downloadSpy = vi.spyOn(gh, "downloadArchiveEffect").mockReturnValue(Effect.succeed({ body, length: tarball.length }));
-    const realRmSync = rmSync;
-    vi.mocked(rmSync).mockImplementationOnce((path, options) => {
+    const fs = spyFs();
+    fs.rmSync.mockImplementationOnce((path, options) => {
       events.push("rmSync");
-      realRmSync(path, options);
+      rmSync(path, options);
     });
 
     await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir));
+      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir, fs));
       yield* pullingSecond.await;
       expect(downloadSpy).toHaveBeenCalledWith(SHA);
       expect(readdirSync(scratchDir)).toEqual([expect.stringMatching(`^sweeper-${SHA}-`)]);
@@ -552,6 +551,61 @@ describe("makeSweeperHandlerEffect (TestClock & orchestration)", () => {
       done: true,
       closed: [{ pr: 7, reason: "conflict-unresolved" }],
     });
+    expect(deliveredIds).toEqual(["sweeper-prclosed-7-2026-12-14"]);
+  });
+
+  it("closes as stale from the first gate run on the head, though re-evaluations posted newer failing runs", async () => {
+    const scratchDir = makeScratchDir();
+    const fixedNowMs = Date.parse("2026-12-14T15:30:00Z");
+    const store = new MemoryObjectStore();
+    await store.put("audit", "sweeper/state.json", JSON.stringify({ version: 1, day: "2026-12-14", phase: "prs", cursor: "1", conflict_since: {} }));
+    const summary = "```\nstatus: failure\nreasons: schema\nerrors: 1\nflags: 0\n```";
+    // The first failing run is 8 days old; the sweeper's own stale-warning label and later edits re-ran the gate since.
+    const run = (id: number, daysAgo: number) => ({
+      id, head_sha: SHA, status: "completed", conclusion: "failure", started_at: new Date(fixedNowMs - daysAgo * 86_400_000).toISOString(),
+      app: { slug: "shrincs-review-bot" }, external_id: "pr:7", output: { summary },
+    });
+    const runs = [run(1, 8), run(2, 4), run(3, 0.01)];
+    const listed: (string | null)[] = [];
+    const deliveredIds: string[] = [];
+    const f = fakeFetch((req) => {
+      if (req.url.pathname === `/repos/${REPO}/pulls`) {
+        return jsonResponse([{ number: 7, draft: false, head: { sha: SHA, ref: "p/proposal" }, labels: [{ name: "hygiene:stale-warning" }, { name: "kind:proposal" }] }]);
+      }
+      if (req.url.pathname === `/repos/${REPO}/commits/${SHA}/check-runs`) {
+        // As GitHub: `latest` (the default) lists only the newest run of the name, `all` lists every run.
+        listed.push(req.url.searchParams.get("filter"));
+        const all = req.url.searchParams.get("filter") === "all";
+        return jsonResponse({ total_count: all ? runs.length : 1, check_runs: all ? [...runs].reverse() : [runs[2]] });
+      }
+      if (req.url.pathname === `/repos/${REPO}/pulls/7`) {
+        if (req.method === "GET") return jsonResponse({ mergeable: true, mergeable_state: "clean" });
+        if (req.method === "PATCH") return jsonResponse({ number: 7, state: "closed" });
+      }
+      if (req.method === "DELETE" && req.url.pathname === `/repos/${REPO}/issues/7/labels/hygiene%3Astale-warning`) return jsonResponse([]);
+      if (req.url.origin === API && req.url.pathname === "/internal/events") {
+        const delivery = req.headers["x-shrincs-delivery"];
+        if (delivery) deliveredIds.push(delivery);
+        return jsonResponse({ ok: true }, 200);
+      }
+      return undefined;
+    });
+    const handle = makeSweeperHandlerEffect(BASE_ENV, {
+      secrets: new StaticSecrets({ "arn:hmac": "test-hmac-secret" }),
+      invoker: new FakeInvoker(),
+      store,
+      tokens: { token: async () => "fake" },
+      fetch: f,
+      sleep: async () => {},
+      scratchDir,
+      logger: silentLogger,
+    });
+    const result = await runWithTestClock(Effect.gen(function* () {
+      yield* TestClock.setTime(fixedNowMs);
+      return yield* handle();
+    }));
+    expect(listed).toEqual(["all"]);
+    expect(result).toMatchObject({ done: true, closed: [{ pr: 7, reason: "stale" }] });
     expect(deliveredIds).toEqual(["sweeper-prclosed-7-2026-12-14"]);
   });
 

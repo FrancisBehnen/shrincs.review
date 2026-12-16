@@ -79,7 +79,7 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 | `CONTENT_STATE_DIR`, `CONTENT_SYNC_INTERVAL_SECONDS`, `CONTENT_SYNC_MIN_GAP_SECONDS`, `CONTENT_SYNC` | no | Content sync from main (ADR 0031); defaults in the unit / code, see below |
 | `ADMIN_HTTP_CONTROLS` | no | `1` serves `POST /api/v1/admin/control` and `GET /api/v1/admin/controls` over HTTP; default off (ADR 0030) |
 | `BROKER_REPORTER_FUNCTION_NAME`, `ISSUE_FILER` | no | Bug reports file through `<prefix>-broker-reporter` (bot App, `{issues: write}`); `ISSUE_FILER=0` turns filing off (manual fallback). Unset name: manual fallback |
-| `AUTO_REVIEW_FUNCTION_NAME`, `AUTO_REVIEW_MODEL`, `AUTO_REVIEW` | no | Automatic review (ADR 0035): `<prefix>-auto-reviewer` (tofu output `auto_reviewer_function_name`; added by hand, not by user data). `AUTO_REVIEW=0` turns it off. Unset name: off |
+| `AUTO_REVIEW_FUNCTION_NAME`, `AUTO_REVIEW_MODELS`, `AUTO_REVIEW_MODEL`, `AUTO_REVIEW` | no | Automatic review (ADR 0035): `<prefix>-auto-reviewer` (tofu output `auto_reviewer_function_name`; added by hand, not by user data). `AUTO_REVIEW_MODELS` (comma-separated panel) wins over `AUTO_REVIEW_MODEL`. `AUTO_REVIEW=0` turns it off. Unset name: off |
 | `RELEASE_VERSION`, `RELEASE_FILE` | no | Release shown in bug reports; the unit sets `RELEASE_FILE=/opt/shrincs/current/release.json` |
 | `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY` (5), `SNAPSHOT_LOCK_DAYS` (30), `SECRETS_FETCH_ATTEMPTS` (8; backoff 2, 4, 8, 16, 30 s ...) | no | Overrides |
 
@@ -144,6 +144,9 @@ monitor directly with `journalctl -fu shrincs-api -g 'ALERT api-(worker|shutdown
   last policy import; verify overdue leases expire after the next 30-second pass. Dispatch still runs and
   `/healthz` can stay green. For `export`, check the configured export directory's space and permissions,
   then verify fresh files after the next 15-minute pass. The separate `shrincs-export.timer` publishes to S3.
+  For `outage-grace` (startup, before listening), check SQLite and disk space, then verify the next 30-second
+  pass logged no further failure and that active leases were extended (audit `lease.extend` with
+  `reason=outage-grace`). Requests in between sweep without the grace, so check for leases expired just after start.
 - `ALERT api-shutdown-failed`: inspect the suffix for an HTTP (8s) or worker (5s) drain timeout, forced stop (1s)
   or app disposal (1s) failure. Correlate with `journalctl -u shrincs-api --since '15 minutes ago'`, verify the replacement is
   healthy if a restart was expected, and check outstanding reviews and content sync for interrupted work.
@@ -161,6 +164,7 @@ content.
 |---|---|---|
 | `CONTENT_STATE_DIR` | `/var/lib/shrincs/content` | Versioned content, `current` symlink, `state.json` |
 | `CONTENT_SYNC_INTERVAL_SECONDS` | `150` | Fallback timer (minimum 30) |
+| `CONTENT_SYNC_MIN_GAP_SECONDS` | `120` | Least time from the end of one run to the start of the next; pushes inside it collapse into one run of the latest main |
 | `CONTENT_SYNC` | on | `0` disables the sync (the API then serves the release content only) |
 
 - Which commit is live: `cat /var/lib/shrincs/content/state.json`; `readlink /var/lib/shrincs/content/current`.
@@ -182,6 +186,7 @@ sudo shrincs-admin control pause  --reason "<why>" scope=global          # emerg
 sudo shrincs-admin control resume --reason "<why>" scope=global
 sudo shrincs-admin control mode   --reason "<why>" mode=degraded-no-leases
 sudo shrincs-admin control cap    --reason "<why>" scope=tier:T1 leases=1
+sudo shrincs-admin control clear-lease-penalty --reason "<why>" person=<id>
 sudo shrincs-admin control reimport --reason "<why>"
 ```
 

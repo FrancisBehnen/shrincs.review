@@ -61,8 +61,27 @@ describe("notification lint (REQ-1218)", () => {
     expect(notify("https://github.com/shrincsnet/shrincs.review/issues/123")).toEqual([]);
     expect(notify("mail me at bob@example.org")).toEqual([]);
   });
+  it("masks fences and inline code in CRLF bodies (github.com-edited PR bodies) as in LF bodies", () => {
+    const lf = "Intro.\n\n```\n@decorator\nSHRINCS/x#1\nhttps://github.com/bitcoin/bips/pull/2407\n```\n\nSee `a\n\nb` @alice\n";
+    expect(notify(lf)).toEqual(["notify.mention"]);
+    expect(notify(lf.replace(/\n/g, "\r\n"))).toEqual(["notify.mention"]);
+    expect(notify(lf.replace(/\n/g, "\r"))).toEqual(["notify.mention"]);
+    // A real mention after a CRLF fence still reports its own line number.
+    expect(lintNotifications("```\r\nx\r\n```\r\n@bob", "PR body")[0]?.message).toMatch(/^line 4:/);
+  });
+  it("a line of only spaces or tabs ends a code span, as a blank line does in CommonMark", () => {
+    expect(notify("an unmatched ` tick\n  \n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
+    expect(notify("an unmatched ` tick\n\t\n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
+    // Control: a span on one paragraph still masks its mention.
+    expect(notify("the handle `@alice\nis` quoted")).toEqual([]);
+  });
   it("maskCode keeps line positions", () => {
     expect(maskCode("a `b` c\n```\nx\n```\nd").split("\n")).toHaveLength(5);
+  });
+  it("allows Co-Authored-By trailer emails including bot noreply addresses (#38223)", () => {
+    expect(notify("Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>")).toEqual([]);
+    expect(notify("co-authored-by: Claude <noreply@anthropic.com>")).toEqual([]);
+    expect(notify("Co-Authored-By: A Person <@weird>")).toEqual(["notify.mention"]);
   });
 });
 

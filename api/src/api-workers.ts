@@ -15,7 +15,9 @@ type ReviewHooks = Required<Pick<AutoReviewRuntime, "onResult" | "scheduleResett
 
 interface ApiWorkers {
   fetch: FetchHandler;
+  /** Runs as shutdown starts, before the HTTP drain. The API passes `app.abortRequests` here on purpose (server.ts). */
   onShutdown?: () => void;
+  /** Runs only if the HTTP drain misses its deadline; the drain then also waits for handlers to unwind. */
   abortRequests?: () => void;
   /** Keep the app and database alive if work outlasts the forced shutdown deadline. */
   retainResources?: () => void;
@@ -63,7 +65,7 @@ function monitor(stage: WorkerStage, task: Effect.Effect<unknown, Cause.UnknownE
 }
 
 /** Start API workers and the listener in one scope. On close, stop ticks before draining the listener and active jobs. */
-export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: ApiWorkers) {
+export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: ApiWorkers) {
   const { contentSync, dispatch, resettle, exportData } = jobs;
 
   // One consumer serializes dispatch; results and ticks share one pending rerun.

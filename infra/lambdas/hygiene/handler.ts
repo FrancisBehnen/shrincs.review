@@ -7,13 +7,15 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
+import { BUG_CREDITS_PATH } from "../../../checker/src/governance.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
-import { parseBranch, parsePrForm, type CommitInput, type PrFile } from "../../../checker/src/pr.ts";
+import { parseBranch, parsePrForm, UNSOLICITED_TASK, type CommitInput, type PrFile } from "../../../checker/src/pr.ts";
 import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
+import { HttpPortFailure } from "../lib/http-attempt.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { OPEN_PR_LIMIT_LABEL, evaluateGate, waitsOnOthers, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
+import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type GateInput, type LeaseVerification } from "./gate.ts";
 
 export const CHECK_NAME = "shrincs-gate";
 
@@ -28,6 +30,7 @@ export interface PrDetails {
   author_login: string;
   /** `open` / `closed` from GitHub; review events carry no PR state, so they check this. */
   state?: string;
+  draft?: boolean;
   /** GitHub's count of changed files; the file listing stops at 3000. Unknown counts as incomplete. */
   changed_files?: number;
 }
@@ -40,6 +43,8 @@ export interface GithubPort {
   readFile(sha: string, path: string): Promise<string | undefined>;
   /** Optional base-branch text lookup for record ownership and immutability checks on withdrawals/amendments/edits. */
   readBaseFile?(number: number, path: string): Promise<string | undefined>;
+  /** Entry names of a directory on the PR's base commit (empty when missing). Optional for fakes. */
+  listBaseDir?(number: number, dir: string): Promise<string[]>;
   listApprovals(number: number): Promise<{ user_id: number }[]>;
   /** PRs for a head SHA in a merge_group batch. */
   prsForMergeGroup(headSha: string): Promise<number[]>;
@@ -52,6 +57,8 @@ export interface GithubPort {
   postCheckRun(run: { name: string; head_sha: string; external_id: string; conclusion: "success" | "failure"; output: { title: string; summary: string } }): Promise<void>;
   setLabels(number: number, change: { add: string[]; remove: string[] }): Promise<void>;
   close(number: number, reason: string): Promise<void>;
+  /** Optional structured feedback review comment posted before auto-closing a failing PR. */
+  commentOnPr?(number: number, body: string): Promise<void>;
   /**
    * Open PRs of one author that carry `label`, oldest first. Optional: without it, a PR that waits on the open-PR
    * limit is only evaluated again by its own events (push, edit, review).
@@ -65,9 +72,14 @@ export interface LeaseVerifyResponse {
   in_grace?: boolean;
   holder_tier?: string;
   kind?: string;
+  /** The lease's task (absent from an older API: the branch's task is then not bound to it). */
+  task?: string;
   reserved_ids?: string[];
   /** IDs reserved by the lease's holder under any lease or none (issue 1166); absent from an older API. */
   holder_reserved_ids?: string[];
+  /** The lease task's subject and round (absent from an older API: reviews are then not bound to them). */
+  subject?: string | null;
+  subject_round?: number | null;
 }
 
 /** The IDs a PR may use for new records: its lease's and its author's reservations (undefined: the API did not say). */
@@ -78,6 +90,8 @@ function reservedFor(r: LeaseVerifyResponse): string[] | undefined {
 export interface TaskApiPort {
   /** GET /internal/leases/verify (HMAC). Throws when the API is unreachable. */
   verifyLease(q: { lease: string; holder: number; finding?: string }): Promise<LeaseVerifyResponse>;
+  /** GET /internal/ids/held (HMAC). Optional for backwards compatibility with older APIs and mocks. */
+  heldIds?(holder: number): Promise<{ holder: number; reserved_ids: string[] }>;
   /** POST /internal/events (HMAC). */
   postEvent(ev: Record<string, unknown>): Promise<void>;
   /** Contributor tier and open PR count, from the API's people/prs tables. Throws when unreachable. */
@@ -121,6 +135,36 @@ function port<A>(call: () => Promise<A>) {
   return Effect.tryPromise({ try: call, catch: error => error });
 }
 
+/** Where a PR comment is posted: record-pr failure feedback, the explanation before a close, or in-place feedback. */
+export type CommentStage = "record-pr-feedback" | "close" | "feedback";
+
+/**
+ * Post a PR comment (best effort). A failed post is logged as `hygiene.comment_failed` and the caller carries on:
+ * a comment is never worth failing the gate, the labels or the close that follows it. Defects still propagate.
+ */
+const commentOrLog = Effect.fnUntraced(function* (deps: HygieneDeps, pr: number, body: string, stage: CommentStage) {
+  if (!deps.github.commentOnPr) return;
+  const comment = deps.github.commentOnPr.bind(deps.github);
+  yield* port(() => comment(pr, body)).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("hygiene.comment_failed").pipe(Effect.annotateLogs({ pr, stage, ...describePortError(error) })),
+    ),
+  );
+});
+
+/** Loggable fields of a port failure: its tag and HTTP status when it has them, and its message. */
+function describePortError(error: unknown): { error_tag?: string; status?: number; phase?: string; error: string } {
+  if (error instanceof HttpPortFailure) return { ...describePortError(error.cause), phase: error.phase };
+  const e = error as { _tag?: unknown; status?: unknown } | null;
+  const tag = typeof e?._tag === "string" ? e._tag : error instanceof Error ? error.name : undefined;
+  const status = typeof e?.status === "number" ? e.status : undefined;
+  return {
+    ...(tag === undefined ? {} : { error_tag: tag }),
+    ...(status === undefined ? {} : { status }),
+    error: error instanceof Error ? error.message : String(error),
+  };
+}
+
 const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, contents: Record<string, string>): Effect.fn.Return<LeaseVerification> {
   const b = parseBranch(pr.head_ref);
   if (b?.kind === "review" && b.review) return yield* verifyReview(deps, pr, b.review, contents);
@@ -132,8 +176,37 @@ const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, co
   const kind = r.kind as TaskKind | undefined;
   if (r.reason === "finding-id-not-reserved") return { status: "active", lease: b.lease, owns_finding_id: false, task_kind: kind, reserved_ids: reservedFor(r) };
   if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind };
+  if (!branchTaskMatchesLease(b.task, r)) return { status: "none", lease: b.lease, task_kind: kind };
+  // Review form 1 (protocol 6.4) puts a review on a `t/` branch: it is bound to the lease's subject like an `r/` one.
+  for (const review of reviewRecordIds(contents)) {
+    if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind };
+  }
   return { status: r.in_grace ? "grace" : "active", lease: b.lease, owns_finding_id: b.finding ? true : undefined, task_kind: kind, reserved_ids: reservedFor(r) };
 });
+
+/** A task ID a `t/` branch can name (checker/src/pr.ts `BRANCHES`). Synthetic tasks (`<MIS-id>#misalignment`) cannot. */
+const BRANCH_TASK_RE = new RegExp(`^(?:TASK-\\d{6,}|${UNSOLICITED_TASK})$`);
+
+/**
+ * A `t/<TASK-id>/<lease>` branch names its task, and the path rules, the record `task:` binding and the answered-task
+ * settlement all trust that name. The lease must be that task's: otherwise a lease for one task could file records
+ * under any other task, and retire it. A lease whose task no branch can name is not bound, nor is the reply of an
+ * API older than the `task` field.
+ */
+export function branchTaskMatchesLease(branchTask: string | undefined, r: LeaseVerifyResponse): boolean {
+  if (!branchTask || typeof r.task !== "string" || !BRANCH_TASK_RE.test(r.task)) return true;
+  return r.task === branchTask;
+}
+
+/** The IDs of the review records a PR changes (`…/reviews/<REV-id>.md`). */
+function reviewRecordIds(contents: Record<string, string>): string[] {
+  const ids = new Set<string>();
+  for (const path of Object.keys(contents)) {
+    const m = /(?:^|\/)reviews\/(REV-\d{6,})\.md$/.exec(path);
+    if (m?.[1]) ids.add(m[1]);
+  }
+  return [...ids];
+}
 
 /** The `lease:` front-matter field of the PR's own review record (`…/<REV-id>.md`), if the PR changes one. */
 function recordLease(review: string, contents: Record<string, string>): string | undefined {
@@ -165,10 +238,39 @@ const verifyReview = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetai
   const r = verified.success;
   const kind = r.kind as TaskKind | undefined;
   if (!r.valid || !(r.reserved_ids ?? []).includes(review)) return { status: "none", lease, task_kind: kind };
+  if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease, task_kind: kind };
   return { status: r.in_grace ? "grace" : "active", lease, task_kind: kind, reserved_ids: reservedFor(r) };
 });
 
+/**
+ * A review lease is issued for one subject and round, after the random assignment, cluster and prior-reviewer
+ * checks. The review it produces must be of that subject and round: otherwise any review lease could review any
+ * finding or object, or raise `review_round` to set aside every earlier review. Second-look rounds are numbered
+ * separately from review rounds, so only their subject is checked. Tasks without a subject are not bound.
+ */
+export function reviewMatchesLeaseSubject(review: string, contents: Record<string, string>, r: LeaseVerifyResponse): boolean {
+  if (!r.subject) return true;
+  const suffix = /#(?:escalation|second-look)$/.exec(r.subject)?.[0];
+  const subject = suffix ? r.subject.slice(0, -suffix.length) : r.subject;
+  for (const [path, text] of Object.entries(contents)) {
+    if (!path.endsWith(`/${review}.md`)) continue;
+    let data: Record<string, unknown>;
+    try {
+      data = parseFrontMatter(text).data;
+    } catch {
+      return false;
+    }
+    if (data.subject !== subject) return false;
+    const round = typeof data.review_round === "number" ? data.review_round : 1;
+    if (suffix !== "#second-look" && typeof r.subject_round === "number" && round !== r.subject_round) return false;
+    return true;
+  }
+  return true; // no review record in the PR: the tree rules report that
+}
+
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
+/** Head and base file reads in flight at once: the same GitHub calls as reading one at a time, sooner. */
+const FILE_READ_CONCURRENCY = 4;
 
 /**
  * Evaluate the current PR head without writing checks, labels or intake events. Path rules use the PR's own diff;
@@ -203,12 +305,12 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     }
   }
   const changed = files.filter((f) => f.status !== "removed");
+  // Same reads as one at a time, a few in flight; records are built in file order afterwards.
+  const headTexts = yield* Effect.forEach(changed.filter((f) => TEXT.test(f.path)), (f) =>
+    Effect.map(port(() => gh.readFile(pr.head_sha, f.path)), (t) => [f.path, t] as const),
+  { concurrency: FILE_READ_CONCURRENCY });
   const contents: Record<string, string> = {};
-  for (const f of changed) {
-    if (!TEXT.test(f.path)) continue;
-    const t = yield* port(() => gh.readFile(pr.head_sha, f.path));
-    if (t !== undefined) contents[f.path] = t;
-  }
+  for (const [path, t] of headTexts) if (t !== undefined) contents[path] = t;
   let baseContents: Record<string, string> | undefined;
   const parsedBranch = parseBranch(pr.head_ref);
   if (!maintainer && gh.readBaseFile) {
@@ -220,36 +322,72 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
       if (f.status === "modified" && f.path.endsWith(".md") && !f.path.startsWith("people/")) basePaths.add(f.path);
     }
     if (basePaths.size > 0) {
+      const baseTexts = yield* Effect.forEach([...basePaths], (bp) =>
+        Effect.map(port(() => gh.readBaseFile!(number, bp)), (bt) => [bp, bt] as const),
+      { concurrency: FILE_READ_CONCURRENCY });
       baseContents = {};
-      for (const bp of basePaths) {
-        const bt = yield* port(() => gh.readBaseFile!(number, bp));
-        if (bt !== undefined) baseContents[bp] = bt;
-      }
+      for (const [bp, bt] of baseTexts) if (bt !== undefined) baseContents[bp] = bt;
     }
   }
+  // ADR 0047 (no backdating): the gate compares a changed governance/bug-credits.yaml with the base copy, for every author.
+  const bugCreditsBase = gh.readBaseFile && files.some((f) => f.path === BUG_CREDITS_PATH && f.status === "modified")
+    ? yield* port(() => gh.readBaseFile!(number, BUG_CREDITS_PATH))
+    : undefined;
+  // An amendment is allowed once, before review (ADR-1002): count what the finding already has on the base branch.
+  let amendmentBase: GateInput["amendmentBase"];
+  if (!maintainer && parsedBranch?.kind === "amendment" && parsedBranch.finding && gh.listBaseDir) {
+    const dir = `findings/${parsedBranch.finding}`;
+    const [reviews, decisions, top] = yield* Effect.all([
+      port(() => gh.listBaseDir!(number, `${dir}/reviews`)),
+      port(() => gh.listBaseDir!(number, `${dir}/decisions`)),
+      port(() => gh.listBaseDir!(number, dir)),
+    ], { concurrency: 3 });
+    amendmentBase = {
+      reviews: reviews.filter((n) => n.endsWith(".md")).length,
+      decisions: decisions.filter((n) => n.endsWith(".md")).length,
+      withdrawn: top.includes("withdrawal.md"),
+    };
+  }
   // After the contents: a review PR may name its lease only in the review record it adds.
-  const tiers = authorUnverified ? undefined : new Map<number, Tier>([[pr.author_id, maintainer ? "T3" : author.tier]]);
+  const authorEffectiveTier: Tier = maintainer && (author.tier === "T0" || author.tier === "T1" || author.tier === "T2") ? "T3" : author.tier;
+  const tiers = authorUnverified ? undefined : new Map<number, Tier>([[pr.author_id, authorEffectiveTier]]);
   // Wait for the lease read even if tree resolution fails: no retry should outlive this evaluation.
-  const [lease, tree] = yield* Effect.all([
+  const needsHolderIds = parsedBranch?.kind === "proposal" && deps.api.heldIds !== undefined
+    && unreservedRecordIds(files, contents, new Set()).length > 0;
+  const [lease, held, tree] = yield* Effect.all([
     verify(deps, pr, contents),
+    needsHolderIds
+      ? Effect.result(port(() => deps.api.heldIds!(pr.author_id)))
+      : Effect.succeed(undefined),
     Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers))),
-  ], { concurrency: 2 });
+  ], { concurrency: 3 });
   if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
   const treeIssues = tree.success;
+  let holderReservedIds: string[] | undefined;
+  let heldIdsUnverified = false;
+  if (held !== undefined) {
+    if (Result.isSuccess(held)) {
+      holderReservedIds = held.success.reserved_ids;
+    } else if ((held.failure as { status?: number } | undefined)?.status !== 404) {
+      heldIdsUnverified = true;
+    }
+  }
   const queueHeadChanged = event === "merge_group" && mergeGroupSha !== undefined && gh.queueHeadChanged !== undefined
     ? yield* port(() => gh.queueHeadChanged!(number, mergeGroupSha)) : false;
   const body = pr.body ?? "";
   const decision = evaluateGate({
     event,
-    pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login },
+    pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login, draft: pr.draft },
     commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
-    contents, ...(baseContents ? { baseContents } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified }, lease, approvals, treeIssues,
+    contents, ...(baseContents ? { baseContents } : {}), ...(bugCreditsBase !== undefined ? { bugCreditsBase } : {}), ...(amendmentBase ? { amendmentBase } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
+    ...(holderReservedIds !== undefined ? { holder_reserved_ids: holderReservedIds } : {}),
+    approvals, treeIssues,
     sameRepository: pr.sameRepository,
     orchestratorBotUserId: deps.orchestratorBotUserId,
     queueHeadChanged,
     now: new Date(deps.nowMs?.() ?? Date.now()).toISOString(),
   }, deps.policy);
-  return { pr, decision };
+  return { pr, decision, lease };
 });
 
 /** Check-run text is built only from structured fields (REQ-577): reason codes, rule IDs and paths. */
@@ -353,7 +491,7 @@ export function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promis
   return Effect.runPromise(handleHygieneEffect(event, deps));
 }
 
-const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
+export const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
   if (event.review && REVIEW_REEVALUATE.test(event.kind)) {
     // A maintainer approval (or a dismissal) changes the approvals the gate counts: re-post `shrincs-gate` and the
@@ -386,6 +524,25 @@ const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent,
     }));
     return res;
   }
+  if (
+    event.kind === "check_run.completed" &&
+    event.check?.name === "record-pr" &&
+    event.check.conclusion === "failure" &&
+    event.check.app_slug === "github-actions" &&
+    event.check.pull_requests.length > 0
+  ) {
+    for (const prNum of event.check.pull_requests.slice(0, 5)) {
+      if (!Number.isInteger(prNum) || prNum <= 0) continue;
+      const cur = yield* port(() => deps.github.getPr(prNum));
+      if (cur.state !== "open" || cur.draft || cur.head_ref.startsWith("m/") || cur.head_sha !== event.check.head_sha) continue;
+      res.evaluated.push(prNum);
+      if (deps.github.commentOnPr) {
+        const body = formatRecordPrCloseComment(prNum, cur.head_sha);
+        yield* commentOrLog(deps, prNum, body, "record-pr-feedback");
+      }
+    }
+    return res;
+  }
   if (event.pr && event.kind === "pull_request.closed") return yield* recheckWaiting(deps, event.pr.author_login, res);
   if (!event.pr || !PR_REEVALUATE.test(event.kind)) return res;
   if (event.pr.state !== "open") return res;
@@ -393,7 +550,7 @@ const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent,
 });
 
 const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: number, kind: string) {
-  const { pr, decision } = yield* evaluatePrEffect(deps, "pull_request", number);
+  const { pr, decision, lease } = yield* evaluatePrEffect(deps, "pull_request", number);
   const res: HygieneResult = { evaluated: [pr.number], closed: [], intake: [] };
   // The open-PR limit is admission-only. All other holds, including an unreachable lease
   // service, are binding on a queued entry. Never issue a queue success from a PR event.
@@ -409,22 +566,55 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
   }
   if (decision.labels.add.length || decision.labels.remove.length) yield* port(() => deps.github.setLabels(pr.number, decision.labels));
   const close = decision.close;
-  if (close && !REVIEW_REEVALUATE.test(kind) && kind !== RECHECK_KIND) {
+  const shouldClose = Boolean(close) && !REVIEW_REEVALUATE.test(kind) && kind !== RECHECK_KIND && kind !== "pull_request.reopened" && !pr.draft;
+  if (shouldClose && close) {
+    if (deps.github.commentOnPr) {
+      const comment = formatGateCloseComment({
+        number: pr.number,
+        headSha: pr.head_sha,
+        branchParsed: parseBranch(pr.head_ref) !== undefined,
+        decision,
+        lease: lease.lease,
+        leaseActive: lease.status === "active" || lease.status === "grace",
+        closed: true,
+      });
+      // The close goes ahead even when the explanation could not be posted; the failure is logged.
+      yield* commentOrLog(deps, pr.number, comment, "close");
+    }
     yield* port(() => deps.github.close(pr.number, close));
     res.closed.push(pr.number);
+  } else if (
+    deps.github.commentOnPr &&
+    decision.conclusion === "failure" &&
+    !pr.draft &&
+    !pr.head_ref.startsWith("m/") &&
+    /^pull_request\.(?:opened|synchronize|edited)$/.test(kind) &&
+    !waitsOnOthers(decision.reasons)
+  ) {
+    // Keep fixable PRs open and post structured remediation feedback so contributors can edit or push in place.
+    const comment = formatGateCloseComment({
+      number: pr.number,
+      headSha: pr.head_sha,
+      branchParsed: parseBranch(pr.head_ref) !== undefined,
+      decision,
+      lease: lease.lease,
+      leaseActive: lease.status === "active" || lease.status === "grace",
+      closed: false,
+    });
+    yield* commentOrLog(deps, pr.number, comment, "feedback");
   }
   // Record the PR with the Task API (REQ-1211 intake only once submission-gate passed; never for closed PRs).
   // `pr` was read from GitHub for this run: when it is no longer open (the webhook waited, and the PR was closed or
   // merged meanwhile), nothing is posted, so a late run cannot put it back on the author's attention list as
   // failing (issues 4539, 16785).
   const live = pr.state === undefined || pr.state === "open";
-  if (!close && live && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(kind)) {
+  if (!shouldClose && live && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(kind)) {
     const ev = yield* intakeEvent(deps, pr, decision);
     if (kind === "pull_request.synchronize") ev.type = "pr.synchronized";
     // The reconciler sweeper retries from GitHub state (REQ-741); never fail the check for this.
     const posted = yield* Effect.isSuccess(port(() => deps.api.postEvent(ev)));
     if (posted && ev.submission_gate === "passed") res.intake.push(decision.intake!.finding_id);
-  } else if (!close && live && kind !== RECHECK_KIND && decision.conclusion === "success") {
+  } else if (!shouldClose && live && kind !== RECHECK_KIND && decision.conclusion === "success") {
     // Any other run of the gate on an open PR (a review, a label, ready for review) that passes tells the Task API
     // so. Without this a PR that failed once and passed later, after an approval, stayed
     // `failing-pr` until its next push and blocked its author's leases (issue 17658). Best effort, like the above.

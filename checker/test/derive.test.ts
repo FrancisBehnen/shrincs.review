@@ -41,6 +41,14 @@ describe("initial consensus (§5.11 step 2)", () => {
     const c = ctx({ 2: { conflicted: true } }, { notCounted: (id) => (id === reviews[2]?.data.id ? "ring" : undefined) });
     expect(deriveFinding(bundle(findingData(F), reviews), c).reviews.map((r) => r.reason)).toEqual(["conflict-register", undefined, "ring"]);
   });
+  it("where browser confirmations are known, human_confirmed in the review counts only with one", () => {
+    const f = findingData(F, { claimed_severity: "high" });
+    const reviews = [reviewRec(F, 2, "valid", "high"), reviewRec(F, 3, "valid", "high"), reviewRec(F, 4, "valid", "high", human)];
+    const badge = { 4: { badge: true } };
+    expect(deriveFinding(bundle(f, reviews), ctx(badge, { humanConfirmed: () => false })).verified_severity).toBe("medium");
+    const confirmed = ctx(badge, { humanConfirmed: (id, reviewer) => id === reviews[2]!.data.id && reviewer === 4 });
+    expect(deriveFinding(bundle(f, reviews), confirmed).verified_severity).toBe("high");
+  });
   it("high claims need a human badge holder (supervised/manual and confirmed)", () => {
     const f = findingData(F, { claimed_severity: "high" });
     const plain = [reviewRec(F, 2, "valid", "high"), reviewRec(F, 3, "valid", "high"), reviewRec(F, 4, "valid", "high")];
@@ -71,6 +79,8 @@ describe("initial consensus (§5.11 step 2)", () => {
     const three = [...rs, reviewRec(F, 4, "duplicate-of")];
     expect(deriveFinding(bundle(high, three), ctx()).state).toBe("in-review");
     expect(deriveFinding(bundle(high, three), ctx({ 4: { tier: "T3" } })).state).toBe("duplicate");
+    expect(deriveFinding(bundle(high, three), ctx({ 4: { tier: "T4" } })).state).toBe("duplicate");
+    expect(deriveFinding(bundle(high, three), ctx({ 4: { tier: "T5" } })).state).toBe("duplicate");
   });
   it("flags a rescope when half the support is valid-narrower", () => {
     const b = bundle(findingData(F), [reviewRec(F, 2, "valid-narrower"), reviewRec(F, 3, "valid"), reviewRec(F, 4, "valid")]);
@@ -240,5 +250,38 @@ describe("node status (REQ-1108) and graveyard (REQ-341, REQ-342)", () => {
     expect(later.findings[0]?.reviews[0]?.tier).toBe("T1");
     expect(all.nodes["CON-a"]).toBe("draft");
     expect(all.rule_version).toBe(policy.quorum.version);
+  });
+  it("nodeAcceptedAt uses accepted_since instead of earlier provisional/advisory des.at (#38130)", () => {
+    const tvs = rec("crosstest/vectors/TVS-000801.md", common("TVS-000801", "test-vector-set") as unknown as CommonFrontMatter);
+    const provisionalConfirmedCtx = ctx({}, {
+      designation: () => ({
+        object: "TVS-000801",
+        verdict: "valid",
+        severity: null,
+        duplicate_of: null,
+        effect: "provisional",
+        confirmed: true,
+        at: "2026-12-01T10:00:00Z",
+        accepted_since: "2026-12-05T12:00:00Z",
+      }),
+    });
+    expect(nodeAcceptedAt(tvs, [], provisionalConfirmedCtx)).toBe("2026-12-05T12:00:00.000Z");
+
+    const node = conRec("proof-node");
+    const advisoryVerifiedCtx = ctx({}, {
+      designation: () => ({
+        object: "CON-proof-node",
+        verdict: "valid",
+        severity: null,
+        duplicate_of: null,
+        effect: "decides",
+        confirmed: false,
+        proof_related: true,
+        prover_verified: true,
+        at: "2026-12-01T10:00:00Z",
+        accepted_since: "2026-12-05T14:00:00Z",
+      }),
+    });
+    expect(nodeAcceptedAt(node, [], advisoryVerifiedCtx)).toBe("2026-12-05T14:00:00.000Z");
   });
 });

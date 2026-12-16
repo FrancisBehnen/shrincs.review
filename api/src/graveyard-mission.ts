@@ -1304,6 +1304,11 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
     if (!reasoning) throw new ApiError("invalid-input", "reasoning: non-empty string required");
 
     const findingId = typeof body.finding_id === "string" && /^FND-\d+$/.test(body.finding_id.trim()) ? body.finding_id.trim() : null;
+    // A check's record_id feeds misalignmentFindingOriginCredit, so it must name a finding that exists in the
+    // imported repo; an arbitrary FND-* id would otherwise be stored and later linked to this misalignment.
+    if (findingId !== null && !(ctx.repo?.findings ?? []).some((b) => b.finding.data.id === findingId)) {
+      throw new ApiError("invalid-input", `finding_id: ${findingId} is not a finding in the current repo`);
+    }
     const outcome: "confirm" | "refute" = rawVerdict.startsWith("confirm") ? "confirm" : "refute";
     const updated = recordValidMisalignmentCheck(ctx, mis, l, outcome, findingId, reasoning, requestId, `u${person}`);
     return {
@@ -1315,8 +1320,51 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
   });
 }
 
+const EXPLICIT_REFUTE_PATTERNS: readonly RegExp[] = [
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:refute|refuted|not\s+confirmed|does\s+not\s+confirm|cannot\s+confirm|can't\s+confirm|unconfirmed)\b/i,
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:`?mis-\d+`?|the\s+(?:cross-check|misalignment|proposal)(?:\s+claim)?)\s+(?:is\s+)?(?:refuted|rejected|invalid|not\s+confirmed|does\s+not\s+hold|fails)\b/i,
+  /\bthe\s+verdict\s+is\s+[*_`]*refute[ds]?\b/i,
+  /\b(?:does\s+not|do\s+not|did\s+not|cannot|can't|could\s+not|fails?\s+to|unable\s+to)\s+confirm\b/i,
+  /\b(?:`?mis-\d+`?|the\s+(?:misalignment|proposal))\s+(?:is\s+)?(?:refuted|rejected|invalid|not\s+confirmed|does\s+not\s+hold|fails\s+to\s+hold)\b/i,
+  /\brefutes?\s+(?:the\s+)?(?:misalignment|proposal|`?mis-\d+`?)\b/i,
+  /\b(?:not\s+confirmed|unconfirmed)\s*[:—–-]\s*`?mis-\d+`?\b/i,
+];
+
+const EXPLICIT_CONFIRM_PATTERNS: readonly RegExp[] = [
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:confirm|confirmed|holds)\b/i,
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:`?mis-\d+`?|the\s+(?:cross-check|misalignment|proposal)(?:\s+claim)?)\s+(?:is\s+)?(?:confirmed|holds)\b/i,
+  /\bthe\s+verdict\s+is\s+[*_`]*confirm(?:ed)?\b/i,
+  /\b(?:confirm|confirms|confirmed)\s+`?mis-\d+`?\b/i,
+  /\b`?mis-\d+`?(?:\s+on\s+`?grv-\d+`?)?\s*(?:[:—–-]\s*|\s+(?:is\s+|half\s+|partly\s+)?)?(?:confirmed|confirmation|holds)\b/i,
+  /\b(?:cross-check|misalignment\s+check)\s+of\s+`?mis-\d+`?(?:\s+on\s+`?grv-\d+`?)?\s*[:—–-]\s*confirmed\b/i,
+  /\b(?:the\s+)?misalignment\s+(?:is\s+(?:correct|confirmed)|holds)\b/i,
+];
+
 /**
- * Settle merged repo deliverables (`findings/FND-*` -> confirm, `graveyard/GRV-*` -> refute) written under a
+ * Derives the misalignment verification verdict (`"confirm"` vs `"refute"`) from a graveyard record.
+ * Checks an optional explicit front-matter `verdict` field first, then inspects `title`, `summary`,
+ * `where_it_broke`, and `body` in order, checking explicit refutation markers before confirmation markers
+ * so negated confirmations (e.g. "does not confirm", "cannot confirm") are never misclassified.
+ */
+export function deriveGraveyardMisalignmentOutcome(record: RecordFile<GraveyardFrontMatter>): "confirm" | "refute" {
+  const d = record.data;
+  const rawVerdict = (d as { verdict?: unknown }).verdict;
+  if (typeof rawVerdict === "string") {
+    const v = rawVerdict.trim().toLowerCase();
+    if (v === "confirm" || v === "confirmed") return "confirm";
+    if (v === "refute" || v === "refuted") return "refute";
+  }
+  const fields = [d.title, d.summary, d.where_it_broke, record.body];
+  for (const field of fields) {
+    if (typeof field !== "string" || !field.trim()) continue;
+    if (EXPLICIT_REFUTE_PATTERNS.some((re) => re.test(field))) return "refute";
+    if (EXPLICIT_CONFIRM_PATTERNS.some((re) => re.test(field))) return "confirm";
+  }
+  return "refute";
+}
+
+/**
+ * Settle merged repo deliverables (`findings/FND-*` -> confirm, `graveyard/GRV-*` -> derived verdict) written under a
  * `#misalignment` verification lease onto `misalignment_checks`, evaluating survival & promotion automatically.
  */
 export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, requestId: string, actor: string): void {
@@ -1324,12 +1372,18 @@ export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, 
   if (!openMis.length) return;
   const byTask = new Map(openMis.map((m) => [m.task_id, m]));
 
-  const trySettleRecord = (recordId: string, taskId: string | undefined, leaseId: string | undefined, authors: number[], outcome: "confirm" | "refute") => {
+  const trySettleRecord = (recordId: string, taskId: string | undefined, leaseId: string | undefined, authors: number[], outcome: () => "confirm" | "refute") => {
     let lease: LeaseRow | undefined = leaseId ? leaseRow(ctx, leaseId) : undefined;
     const mis = (lease ? byTask.get(lease.task) : undefined) ?? (taskId ? byTask.get(taskId) : undefined);
     if (!mis || mis.state !== "verifying") return;
-    if (!lease && authors.length > 0) {
-      const firstAuthor = authors[0]!;
+    // `lease:` and `task:` are front matter any contributor can write, and the gate only ties the branch lease to
+    // the pull request author. So the vote counts only for the record's first author (the gate enforces
+    // `authors[0] === pr.author_id`), under that author's own lease on this misalignment's verification task.
+    // Otherwise a record naming someone else's lease would cast that contributor's vote.
+    const firstAuthor = authors[0];
+    if (firstAuthor === undefined) return;
+    if (lease && (lease.task !== mis.task_id || lease.holder !== firstAuthor)) lease = undefined;
+    if (!lease) {
       lease = queryOne<LeaseRow>(
         ctx.db,
         (sql) => sql`SELECT * FROM leases WHERE task = ${mis.task_id} AND holder = ${firstAuthor} AND state IN ('active', 'fulfilled') ORDER BY id DESC LIMIT 1`,
@@ -1355,18 +1409,19 @@ export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, 
       }),
     );
     if (alreadyChecked) return;
-    const updated = recordValidMisalignmentCheck(ctx, mis, activeLease, outcome, recordId, `Merged repo deliverable ${recordId}`, requestId, actor);
+    const updated = recordValidMisalignmentCheck(ctx, mis, activeLease, outcome(), recordId, `Merged repo deliverable ${recordId}`, requestId, actor);
     byTask.set(mis.task_id, updated);
   };
 
   for (const b of repo.findings) {
     const f = b.finding.data;
     if (b.withdrawal) continue;
-    trySettleRecord(f.id, typeof f.task === "string" ? f.task : undefined, typeof f.lease === "string" ? f.lease : undefined, f.authors ?? [], "confirm");
+    trySettleRecord(f.id, typeof f.task === "string" ? f.task : undefined, typeof f.lease === "string" ? f.lease : undefined, f.authors ?? [], () => "confirm");
   }
   for (const g of repo.graveyard) {
     const d = g.data;
-    trySettleRecord(d.id, typeof d.subject === "string" ? d.subject : undefined, typeof d.lease === "string" ? d.lease : undefined, d.authors ?? [], "refute");
+    const taskId = typeof d.task === "string" ? d.task : (typeof d.subject === "string" ? d.subject : undefined);
+    trySettleRecord(d.id, taskId, typeof d.lease === "string" ? d.lease : undefined, d.authors ?? [], () => deriveGraveyardMisalignmentOutcome(g));
   }
 }
 
@@ -1452,22 +1507,26 @@ export function misalignmentFindingOriginCredit(
         SELECT id, grv_id, task_id FROM misalignments WHERE state = 'promoted' ORDER BY id
       `;
       const byTaskMap = new Map<string, string>();
-      const byLeaseMap = new Map<string, string>();
-      const byCheckRecordMap = new Map<string, string>();
+      const byLeaseMap = new Map<string, { grvId: string; holder: number }>();
+      const byCheckRecordMap = new Map<string, { grvId: string; leaseId: string }>();
       const promotedGrvIdSet = new Set<string>();
       for (const m of promotedRows) {
         promotedGrvIdSet.add(m.grv_id);
         byTaskMap.set(m.task_id, m.grv_id);
-        const leases = yield* sql<{ id: string }>`SELECT id FROM leases WHERE task = ${m.task_id}`;
+        const leases = yield* sql<{ id: string; holder: number }>`SELECT id, holder FROM leases WHERE task = ${m.task_id}`;
         for (const l of leases) {
-          byLeaseMap.set(l.id, m.grv_id);
+          byLeaseMap.set(l.id, { grvId: m.grv_id, holder: l.holder });
         }
-        const checks = yield* sql<{ record_id: string }>`
-          SELECT record_id FROM misalignment_checks
+        const checks = yield* sql<{ record_id: string; lease_id: string }>`
+          SELECT record_id, lease_id FROM misalignment_checks
           WHERE misalignment_id = ${m.id} AND outcome = 'confirm' AND record_id IS NOT NULL
+          ORDER BY id
         `;
+        // First check wins: a later check naming the same finding cannot take over an earlier mapping.
         for (const c of checks) {
-          if (c.record_id.startsWith("FND-")) byCheckRecordMap.set(c.record_id, m.grv_id);
+          if (c.record_id.startsWith("FND-") && !byCheckRecordMap.has(c.record_id)) {
+            byCheckRecordMap.set(c.record_id, { grvId: m.grv_id, leaseId: c.lease_id });
+          }
         }
       }
       return {
@@ -1479,11 +1538,15 @@ export function misalignmentFindingOriginCredit(
       };
     }),
   );
+  // `promoted_to_finding` is front matter any contributor can write, so it only counts on a graveyard record the
+  // server itself promoted (a `misalignments` row in state 'promoted'); otherwise anyone could point a record at
+  // someone else's accepted finding and collect its origin credit. The first promoted record keeps the mapping.
   const byAmnestyFinding = new Map<string, string>();
   for (const g of repo.graveyard) {
+    if (!promotedGrvIds.has(g.data.id)) continue;
     if (isAmnestyPromotedGraveyard(g as unknown as RecordFile<CommonFrontMatter>)) {
       const fnd = (g.data as unknown as { promoted_to_finding?: string }).promoted_to_finding;
-      if (typeof fnd === "string") byAmnestyFinding.set(fnd, g.data.id);
+      if (typeof fnd === "string" && !byAmnestyFinding.has(fnd)) byAmnestyFinding.set(fnd, g.data.id);
     }
   }
   if (promoted.length === 0 && byAmnestyFinding.size === 0) return [];
@@ -1530,10 +1593,21 @@ export function misalignmentFindingOriginCredit(
     const linkHit = (Array.isArray(f.links) ? f.links : [])
       .map((l) => (l as { target?: unknown })?.target)
       .find((t): t is string => typeof t === "string" && promotedGrvIds.has(t) && sharesConcreteAnchor(f, t));
+    // A check's record_id is chosen by the verifier, so it only links a finding to the check's misalignment when the
+    // finding itself corroborates it: it cites the verifier's lease, or shares a concrete anchor with the GRV record.
+    // `lease:` is front matter the finder writes and no gate ties it to them, so it links the finding to a
+    // misalignment only when the lease's holder is one of the finding's authors. Otherwise a finder could name any
+    // lease of a promoted misalignment and choose which graveyard author is paid origin credit.
+    const citedLease = typeof f.lease === "string" ? byLease.get(f.lease) : undefined;
+    const ownLease = citedLease && (f.authors ?? []).includes(citedLease.holder) ? citedLease : undefined;
+    const checkRecord = byCheckRecord.get(f.id);
+    const checkHit = checkRecord && ((ownLease !== undefined && f.lease === checkRecord.leaseId) || sharesConcreteAnchor(f, checkRecord.grvId))
+      ? checkRecord.grvId
+      : undefined;
     const grvId =
-      byCheckRecord.get(f.id)
-      ?? (typeof f.lease === "string" ? byLease.get(f.lease) : undefined)
+      ownLease?.grvId
       ?? (typeof f.task === "string" ? byTask.get(f.task) : undefined)
+      ?? checkHit
       ?? byAmnestyFinding.get(f.id)
       ?? targetHit
       ?? linkHit;

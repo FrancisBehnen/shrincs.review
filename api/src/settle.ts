@@ -7,23 +7,23 @@
 // The first run after a release that widens the rules is the backfill: everything already accepted on `main` is
 // "new" to the ledger and is posted once, with daily caps applied on each record's own acceptance day.
 import {
-  FOLLOW_UP_SUBJECT_PREFIX, OBJECT_POINT_EVENTS, deriveFinding, isReversalEvent, objectPoints, pointsForOutcomes, reconcileLedger, splitHalfEven,
-  type FindingBundle, type FindingOutcome, type LedgerDraft, type PointsHistory, type PointsPolicy, type RepoContent,
+  FOLLOW_UP_SUBJECT_PREFIX, OBJECT_POINT_EVENTS, deriveFinding, designationRequiresConfirmation, hasUnverifiedExecutionCaveat, isReversalEvent, objectPoints, pointsForOutcomes, reconcileLedger, splitHalfEven,
+  type Designation, type FindingBundle, type FindingOutcome, type LedgerDraft, type PointsHistory, type PointsPolicy, type RepoContent, type Severity,
 } from "@shrincs/checker";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import { designationLookup } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
 import { tx } from "./db.ts";
-import { clusters } from "./controls.ts";
 import {
   misalignmentFindingOriginCredit,
   misalignmentOriginBonusDrafts,
 } from "./graveyard-mission.ts";
 import { QUESTION_SUFFIX } from "./implementers.ts";
+import { linkedAccounts } from "./linked-accounts.ts";
 import { postLedger } from "./ops.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
-import { deriveCtx } from "./tasks.ts";
+import { deriveCtx, memoizedReads } from "./tasks.ts";
 import { parseJson } from "./util.ts";
 
 interface LedgerRow {
@@ -75,8 +75,14 @@ function pointsLocked(ctx: Ctx): (subject: string) => number | null {
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      // Only an ID reserved under a lease of the matching kind carries its lock: a TVS/ADP/PRF ID reserved under
+      // some other fixed-points lease would otherwise skip the mission multiplier and the daily deliverable cap.
       return yield* sql<{ id: string; points_locked: number }>`
-        SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE l.points_locked IS NOT NULL`;
+        SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease
+        WHERE l.points_locked IS NOT NULL AND (
+          (i.prefix = 'TVS' AND l.kind = 'crosstest-vectors')
+          OR (i.prefix = 'ADP' AND l.kind = 'crosstest-adapter')
+          OR (i.prefix = 'PRF' AND l.kind IN ('proof-new', 'proof-recheck')))`;
     }),
   );
   for (const row of rows) {
@@ -97,22 +103,96 @@ export function acceptedSince(ctx: Ctx): Map<string, string> {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       return yield* sql<{ object: string; op: string; at: string; data: string | null }>`
-        SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.clear') ORDER BY seq`;
+        SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.confirm', 'auto-review.clear') ORDER BY seq`;
     }),
   );
-  const cur = new Map<string, { valid: boolean; advisory: boolean; since?: string }>();
+  const claimedSeverityById = new Map<string, Severity>();
+  for (const b of ctx.repo?.findings ?? []) {
+    const id = b.finding.data.id;
+    const sev = b.finding.data.claimed_severity;
+    if (typeof id === "string" && typeof sev === "string") {
+      claimedSeverityById.set(id, sev as Severity);
+    }
+  }
+  interface TrackedAcceptance {
+    valid: boolean;
+    advisory: boolean;
+    needsConfirm: boolean;
+    confirmed: boolean;
+    verdict: string;
+    severity: Severity | null;
+    effect: Designation["effect"];
+    since?: string;
+  }
+  const cur = new Map<string, TrackedAcceptance>();
   for (const r of rows) {
     if (r.op === "auto-review.clear") {
       cur.delete(r.object);
       continue;
     }
     const d = (r.data ? JSON.parse(r.data) : {}) as Record<string, unknown>;
-    const at = typeof d.at === "string" ? d.at : r.at;
     const prev = cur.get(r.object);
-    const next = r.op === "auto-review.designate" ? { valid: d.verdict === "valid", advisory: d.proof_related === true } : { valid: prev?.valid === true, advisory: false };
-    cur.set(r.object, { ...next, ...(next.valid && !next.advisory ? { since: prev?.since ?? at } : {}) });
+    let next: Omit<TrackedAcceptance, "since">;
+    let at: string;
+    if (r.op === "auto-review.designate") {
+      at = typeof d.at === "string" ? d.at : r.at;
+      const verdict = typeof d.verdict === "string" ? d.verdict : "";
+      const severity = (typeof d.severity === "string" ? d.severity : null) as Severity | null;
+      const effect: Designation["effect"] = d.effect === "provisional" ? "provisional" : "decides";
+      const needsConfirm = designationRequiresConfirmation(
+        {
+          object: r.object,
+          verdict: (verdict || "needs-info") as Designation["verdict"],
+          severity,
+          effect,
+          confidence: typeof d.confidence === "number" ? d.confidence : undefined,
+          unverified_execution: typeof d.reasoning === "string" ? hasUnverifiedExecutionCaveat(d.reasoning) : false,
+        },
+        claimedSeverityById.get(r.object),
+      );
+      const sameConfirmationKey =
+        prev !== undefined && prev.verdict === verdict && prev.severity === severity && prev.effect === effect;
+      next = {
+        valid: verdict === "valid",
+        advisory: d.proof_related === true,
+        needsConfirm,
+        confirmed: sameConfirmationKey ? prev.confirmed : false,
+        verdict,
+        severity,
+        effect,
+      };
+    } else if (r.op === "auto-review.confirm") {
+      at = typeof d.confirmed_at === "string" ? d.confirmed_at : typeof d.at === "string" ? d.at : r.at;
+      next = {
+        valid: prev?.valid === true,
+        advisory: prev?.advisory === true,
+        needsConfirm: prev?.needsConfirm === true,
+        confirmed: true,
+        verdict: prev?.verdict ?? "",
+        severity: prev?.severity ?? null,
+        effect: prev?.effect ?? "decides",
+      };
+    } else {
+      // auto-review.prover-verified
+      at = typeof d.at === "string" ? d.at : r.at;
+      next = {
+        valid: prev?.valid === true,
+        advisory: false,
+        needsConfirm: prev?.needsConfirm === true,
+        confirmed: prev?.confirmed === true,
+        verdict: prev?.verdict ?? "",
+        severity: prev?.severity ?? null,
+        effect: prev?.effect ?? "decides",
+      };
+    }
+    const eligible = next.valid && !next.advisory && (!next.needsConfirm || next.confirmed);
+    cur.set(r.object, { ...next, ...(eligible ? { since: prev?.since ?? at } : {}) });
   }
-  return new Map([...cur.entries()].filter((e): e is [string, { valid: boolean; advisory: boolean; since: string }] => e[1].since !== undefined).map(([k, v]) => [k, v.since]));
+  return new Map(
+    [...cur.entries()]
+      .filter((e): e is [string, TrackedAcceptance & { since: string }] => e[1].since !== undefined)
+      .map(([k, v]) => [k, v.since]),
+  );
 }
 
 /** Everything the published rules assign right now, for the given repo content. Pure read: posts nothing. */
@@ -122,7 +202,8 @@ export function desiredLedger(ctx: Ctx, repo: RepoContent): LedgerDraft[] {
 
 /**
  * The (person, event, subject) keys whose outcome stands, whatever the caps now pay: the desired ledger with the
- * graph daily cap and the pair cap lifted. A take-back of one of these keys is an amount change, not a reversal.
+ * daily caps, the pair cap and the bug-report 7-day cap lifted. A take-back of one of these keys is an amount
+ * change, not a reversal.
  */
 export function standingKeys(ctx: Ctx, repo: RepoContent): Set<string> {
   const pp = ctx.policy.points as unknown as PointsPolicy;
@@ -133,6 +214,7 @@ export function standingKeys(ctx: Ctx, repo: RepoContent): Set<string> {
     failed_refutation_daily_cap: Number.MAX_SAFE_INTEGER,
     deliverable_daily_cap: Number.MAX_SAFE_INTEGER,
     pair_cap_per_30d: Number.MAX_SAFE_INTEGER,
+    bug_report_cap_7d: undefined,
     duplicate_free_count_30d: 0,
     misalignment_origin_bonus: Math.max(pp.misalignment_origin_bonus ?? 0, DEFAULT_MISALIGNMENT_ORIGIN_BONUS),
     breadth_bonus: pp.breadth_bonus
@@ -144,70 +226,17 @@ export function standingKeys(ctx: Ctx, repo: RepoContent): Set<string> {
 
 const ledgerKey = (d: LedgerDraft) => `${d.person}|${d.event}|${d.subject}`;
 
-const SECOND_ACCOUNT_RE = /\bsecond account of\s+@?([A-Za-z0-9-]+)\b/i;
-
 function buildSettlementHistory(ctx: Ctx, repo: RepoContent): PointsHistory {
-  const linkedPairs = new Set<string>();
-  const linkBoth = (a: number, b: number) => {
-    if (a !== b && Number.isInteger(a) && Number.isInteger(b)) {
-      linkedPairs.add(`${a}|${b}`);
-      linkedPairs.add(`${b}|${a}`);
-    }
-  };
-  for (const members of clusters(ctx)) {
-    for (let i = 0; i < members.length; i++) {
-      for (let j = i + 1; j < members.length; j++) {
-        linkBoth(members[i]!, members[j]!);
-      }
-    }
-  }
-  const violations = runSqlRead(
-    ctx.db,
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return yield* sql<{ reviewer: number; author: number }>`
-        SELECT DISTINCT reviewer, author FROM review_history WHERE violation = 1`;
-    }),
-  );
-  for (const v of violations) {
-    if (v.reviewer !== v.author) linkedPairs.add(`${v.reviewer}|${v.author}`);
-  }
-  const conflicts = [...(ctx.governance.conflicts ?? []), ...(repo.governance?.conflicts ?? [])];
-  if (conflicts.some((c) => SECOND_ACCOUNT_RE.test(c.relationship ?? ""))) {
-    const idByLogin = new Map<string, number>();
-    for (const p of repo.people ?? []) {
-      const d = p.data as { id?: unknown; login?: unknown };
-      if (typeof d.id === "number" && typeof d.login === "string") idByLogin.set(d.login.toLowerCase(), d.id);
-    }
-    for (const oa of ctx.governance.org_admins ?? []) idByLogin.set(oa.login.toLowerCase(), oa.id);
-    for (const m of ctx.governance.maintainers ?? []) idByLogin.set(m.login.toLowerCase(), m.id);
-    const dbPeople = runSqlRead(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        return yield* sql<{ id: number; login: string }>`SELECT id, login FROM people`;
-      }),
-    );
-    for (const p of dbPeople) idByLogin.set(p.login.toLowerCase(), p.id);
-    for (const c of conflicts) {
-      const m = SECOND_ACCOUNT_RE.exec(c.relationship ?? "");
-      if (!m) continue;
-      const a = typeof c.id === "number" ? c.id : (c.login ? idByLogin.get(c.login.toLowerCase()) : undefined);
-      const b = idByLogin.get(m[1]!.toLowerCase());
-      if (a !== undefined && b !== undefined) linkBoth(a, b);
-    }
-  }
-  return {
-    linked: (a, b) => linkedPairs.has(`${a}|${b}`),
-  };
+  const links = linkedAccounts(ctx, repo);
+  return { linked: links.linked };
 }
 
 function desiredFor(ctx: Ctx, repo: RepoContent, pp: PointsPolicy): LedgerDraft[] {
-  const base = deriveCtx(ctx);
+  const base = memoizedReads(deriveCtx(ctx, repo));
   const since = acceptedSince(ctx);
   // Full guardrail amnesty: a promoted MISALIGNMENT disputes the GRV-* record as a "What Holds" claim on the site,
   // while leaving the original author's null-result-accepted / failed-refutation-accepted payout intact in settlement.
-  const amnestyDesignation = designationLookup(ctx, { includePromotedMisalignments: false });
+  const amnestyDesignation = designationLookup(ctx, { includePromotedMisalignments: false, repo });
   const dctx: typeof base = {
     ...base,
     designation: (id) => {
@@ -323,9 +352,20 @@ export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): nu
       }),
     );
     const posted = postedDrafts(rows).filter(isSettled);
+    const pendingAutoReview = new Set(
+      runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ object: string }>`SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched')`;
+        }),
+      ).map((r) => r.object),
+    );
+    const activeDesired = pendingAutoReview.size > 0 ? desired.filter((d) => !pendingAutoReview.has(d.subject)) : desired;
+    const activePosted = pendingAutoReview.size > 0 ? posted.filter((d) => !pendingAutoReview.has(d.subject)) : posted;
     let standing: Set<string> | undefined;
     const stands = (d: LedgerDraft) => (standing ??= standingKeys(ctx, repo)).has(ledgerKey(d));
-    const delta = reconcileLedger(posted, desired, pp.version, { stands });
+    const delta = reconcileLedger(activePosted, activeDesired, pp.version, { stands });
     const agentOf = agentLookup(repo);
     const bySeq = new Map(rows.map((r) => [r.seq, r]));
     const revIndex = buildReversalIndex(rows);
@@ -348,6 +388,10 @@ export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): nu
  * accepted, the asker(s) who are not among its authors share `follow_up_credit`. Event `follow-up-credit` is not an
  * accepted output for tiers. Reconciled like any finding entry, so a later reversal of the outcome reverses it too.
  * ADR 0039: the same for a question put to the swarm (subject `<ASK>#question`).
+ *
+ * The finding's `task` front matter is author-written, so it alone does not establish where the finding came from.
+ * Credit is paid only when the finding's `lease` names a lease issued for that same task and held by one of the
+ * finding's authors; otherwise any accepted finding could name an unrelated follow-up or question task and pay its asker.
  */
 export function followUpCredit(ctx: Ctx, bundles: FindingBundle[], outcomes: FindingOutcome[], pp: PointsPolicy): LedgerDraft[] {
   const credit = pp.follow_up_credit ?? 0;
@@ -357,13 +401,24 @@ export function followUpCredit(ctx: Ctx, bundles: FindingBundle[], outcomes: Fin
   for (const o of outcomes) {
     if (o.state !== "accepted") continue;
     const f = byId.get(o.id)?.finding.data;
-    if (!f || typeof f.task !== "string") continue;
+    if (!f || typeof f.task !== "string" || typeof f.lease !== "string") continue;
+    const task = f.task;
+    const lease = f.lease;
+    const leaseHolder = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ holder: number }>`SELECT holder FROM leases WHERE id = ${lease} AND task = ${task}`;
+        return rows[0]?.holder;
+      }),
+    );
+    if (leaseHolder === undefined || !(f.authors ?? []).includes(leaseHolder)) continue;
     const t = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const rows = yield* sql<{ subject: string | null; subject_authors: string }>`
-          SELECT subject, subject_authors FROM tasks WHERE id = ${f.task} AND synthetic = 1 AND kind = 'lead-research'`;
+          SELECT subject, subject_authors FROM tasks WHERE id = ${task} AND synthetic = 1 AND kind = 'lead-research'`;
         return rows[0];
       }),
     );

@@ -1,9 +1,14 @@
 import type { MinisignKey } from "@shrincs/checker";
-import { loadGovernance, loadPolicy, type GovernanceRoster, type Policy, type RepoContent } from "@shrincs/checker";
+import { loadGovernance, loadPolicy, type GovernanceRoster, type Policy, type RecordCache, type RepoContent } from "@shrincs/checker";
+import type { Console, Layer } from "effect";
+import type { SqlClient } from "effect/sql";
 import type { Db } from "./db.ts";
+import type { SearchIndex } from "./mcp/search-index.ts";
+import type { ReadWorker } from "./read-workers.ts";
 import type { GitHubClient } from "./github.ts";
 import type { IssueFiler } from "./bugreport.ts";
 import type { AutoReviewRuntime } from "./autoreview.ts";
+import type { PullReader } from "./pr-reconcile.ts";
 import type { Clock } from "./util.ts";
 
 export interface ApiConfig {
@@ -49,6 +54,10 @@ export interface Deps {
   policy?: Policy;
   /** Preloaded repository content (tests) to avoid re-reading every file on startup. */
   repo?: RepoContent | null;
+  /** Shared records for the startup load and every content sync (API host); absent = each load parses every file. */
+  recordCache?: RecordCache;
+  /** Skip startup importRepo when db is already pre-seeded with `repo` (tests). */
+  skipStartupImport?: boolean;
   /** GitHub App issue filer for bug reports (broker path); absent -> manual-filing fallback. */
   issueFiler?: IssueFiler;
   /** Why issueFiler is absent: ISSUE_FILER=0 -> "disabled", no broker named -> "unconfigured" (the default). */
@@ -66,6 +75,21 @@ export interface Deps {
   autoReviewGate?: boolean;
   /** Optional shutdown signal aborted when the server begins draining so pre-write I/O unwinds before DB close. */
   shutdownSignal?: AbortSignal;
+  /** Content sync from main (ADR 0031), wired by server.ts on the API host; absent in tests and dev. */
+  contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
+  /** SQL read layer for the snapshot and account routes (tests); defaults to sqliteReadLayer from sqlite-reads.ts. */
+  sqliteReadLayer?: (db: Db) => Layer.Layer<SqlClient.SqlClient>;
+  /** Read-only GitHub PR reader for reconciling and verifying orphan PRs during gate outages; absent in tests unless injected. */
+  pullReader?: PullReader;
+  /** Console for HTTP diagnostics (tests capture them); defaults to the Effect default, globalThis.console. */
+  console?: Console.Console;
+  /**
+   * Build GET /api/v1/snapshot and run the corpus-based MCP tools in worker threads over read-only connections
+   * (read-workers.ts). Needs a file-backed `db`. Absent = everything runs on the main thread.
+   */
+  readWorkers?: { spoolDir: string; url?: URL };
+  /** Defer HttpRouter.toWebHandler() compilation until first HTTP request or ready() (tests). */
+  lazyRouter?: boolean;
 }
 
 export interface Ctx extends Deps {
@@ -75,10 +99,14 @@ export interface Ctx extends Deps {
   repo: RepoContent | null;
   /** Process/app startup instant from the injected clock, used for uptime reporting. */
   startedAt: Date;
+  /** Read workers only: word index that answers `score()` for a whole corpus. */
+  searchIndex?: SearchIndex;
+  /** Read workers only: their connection cannot write, so the main thread records this person's throughput change. */
+  deferThroughputAudit?: (person: number) => void;
+  /** Runs a corpus-based MCP tool on a read worker; absent = on the calling thread. */
+  toolWorker?: Pick<ReadWorker, "tool">;
   random: () => number;
   now(): Date;
-  /** Content sync from main (ADR 0031), set by server.ts on the API host; absent in tests and dev. */
-  contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
 }
 
 export function makeCtx(deps: Deps): Ctx {
@@ -99,7 +127,7 @@ export function defaultConfig(over: Partial<ApiConfig> = {}): ApiConfig {
   return {
     siteOrigin: "https://shrincs.review",
     apiBase: "https://shrincs.review/api/v1",
-    protocolVersion: "0.3.7",
+    protocolVersion: "0.3.9",
     adminHttpControls: false,
     contentRepo: "shrincsnet/shrincs.review",
     exceptionTemplate: "eligibility-exception.yml",

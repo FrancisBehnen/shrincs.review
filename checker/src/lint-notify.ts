@@ -3,6 +3,14 @@
 import { err, type Issue } from "./issues.ts";
 
 /**
+ * Bodies edited on github.com carry CRLF line ends (see `parsePrForm`). The masks below are line-based on `\n` and
+ * would otherwise miss every closing fence (`[ \t]*$` does not match a trailing `\r`) and every `\r\n\r\n` blank line.
+ */
+function normalizeNewlines(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
+/**
  * Mask closed CommonMark fenced code blocks with spaces (keeping `\n` positions).
  * - Backtick fences (` ``` `) MUST NOT contain a backtick in their info string (CommonMark §4.5); otherwise GFM renders
  *   the line as inline code rather than a fenced block.
@@ -61,7 +69,10 @@ export function maskCode(text: string): string {
     let found = -1;
     while (j < chars.length) {
       if (chars[j] === "\n") {
-        if (chars[j + 1] === "\n" || BLOCK_INTERRUPT_LINE_RE.test(out.slice(j + 1, j + 256))) break;
+        // A line of only spaces or tabs is blank in CommonMark too, and ends the paragraph the span is in.
+        let k = j + 1;
+        while (chars[k] === " " || chars[k] === "\t") k++;
+        if (k >= chars.length || chars[k] === "\n" || BLOCK_INTERRUPT_LINE_RE.test(out.slice(j + 1, j + 256))) break;
       }
       if (chars[j] === "`") {
         let close = 0;
@@ -82,9 +93,9 @@ export function maskCode(text: string): string {
   return chars.join("");
 }
 
-/** In DCO trailer lines the `<email>` part is allowed (REQ-1218); require strict email syntax so mentions cannot hide inside `<...>`. */
+/** In DCO and co-author trailer lines the `<email>` part is allowed (REQ-1218); require strict email syntax so mentions cannot hide inside `<...>`. */
 function maskTrailerEmails(text: string): string {
-  return text.replace(/^(Signed-off-by:[^<\n]*)(<[^<>\s@]+@[^<>\s]+>)/gim, (_m, a: string, b: string) => a + " ".repeat(b.length));
+  return text.replace(/^((?:Signed-off-by|Co-Authored-By):[^<\n]*)(<[^<>\s@]+@[^<>\s]+>)/gim, (_m, a: string, b: string) => a + " ".repeat(b.length));
 }
 
 const MENTION = /(?<![\w@./\\+-])@([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})(?:\/[A-Za-z0-9_.-]+)?(?![\w@-])/g;
@@ -109,7 +120,7 @@ const EXTERNAL_ACTIVITY_URL_RE =
 
 export function lintNotifications(text: string, where: string, upstreamOrgs: string[] = []): Issue[] {
   const out: Issue[] = [];
-  const masked = maskTrailerEmails(maskCode(text));
+  const masked = maskTrailerEmails(maskCode(normalizeNewlines(text)));
   // Strip URLs in a single O(L) pass so their paths are not mistaken for mentions or cross-refs; check external issue/PR/discussion/commit URLs.
   const extra = new Set(upstreamOrgs.map((o) => o.toLowerCase()));
   const urlRe = /\bhttps?:\/\/[^\s<>)\]]+/gi;

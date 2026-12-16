@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildFindingWeb,
   buildKnowledgeAtlas,
   buildLeaseKnowledgeContext,
   computeInputsMerkleRoot,
   defaultContext,
   deriveAll,
+  isEnvelope,
   lineageTree,
   objectPoints,
   planDigestShards,
@@ -305,5 +307,371 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
     expect(kctx.stratum).toBe("core-protocol");
     expect((kctx.prior_breaks as unknown[]).length).toBe(1);
     expect((kctx.prior_holds as unknown[]).length).toBe(1);
+    expect(kctx.total_holds).toBe(1);
+
+    // Uncovered target must fall back to atlas_map instead of blind topic_synthesis (#37199).
+    const uncoveredCtx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-000099",
+      targets: ["SPC-uncovered-target"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    const calls = uncoveredCtx.recommended_mcp_calls as { tool: string; args: Record<string, unknown> }[];
+    expect(calls.some((c) => c.tool === "topic_synthesis")).toBe(false);
+    expect(calls[0]).toEqual({ tool: "atlas_map", args: { stratum: "core-protocol" } });
+    expect(calls.some((c) => c.tool === "context_pack" && c.args.target === "SPC-uncovered-target")).toBe(true);
+  });
+
+  it("sorts cluster hold_ids newest-first, caps lease prior_holds at the 5 newest, and exposes accurate total_holds", () => {
+    const holds = [
+      makeGraveyard("GRV-025732", { subject: "SPC-fxmss", created: "2026-12-10" }),
+      makeGraveyard("GRV-025734", { subject: "SPC-fxmss", created: "2026-12-11" }),
+      makeGraveyard("GRV-025738", { subject: "SPC-fxmss", created: "2026-12-12" }),
+      makeGraveyard("GRV-025741", { subject: "SPC-fxmss", created: "2026-12-13" }),
+      makeGraveyard("GRV-026187", { subject: "SPC-fxmss", created: "2026-12-15T09:59:00Z" }),
+      makeGraveyard("GRV-026196", { subject: "SPC-fxmss", created: "2026-12-15T09:59:00Z" }),
+      makeGraveyard("GRV-028417", { subject: "SPC-fxmss", created: "2026-12-15T15:01:00Z" }),
+      // Promoted/superseded hold must be excluded from active holds and total_holds
+      makeGraveyard("GRV-029000", { subject: "SPC-fxmss", created: "2026-12-16", promoted_to_finding: "FND-000001" }),
+    ];
+    const repo = minimalRepo({ findings: [makeBundle("FND-000001", { targets: ["SPC-fxmss"] })], graveyard: holds });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+
+    const topicId = atlas.topicsByTarget.get("SPC-fxmss")?.[0];
+    expect(topicId).toBeDefined();
+    const topic = atlas.topics.get(topicId!)!;
+    // buildClusterStats sorts hold_ids newest-first (created desc, then ID desc)
+    expect(topic.hold_ids).toEqual([
+      "GRV-028417",
+      "GRV-026196",
+      "GRV-026187",
+      "GRV-025741",
+      "GRV-025738",
+      "GRV-025734",
+      "GRV-025732",
+    ]);
+
+    const kctx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-910246",
+      targets: ["SPC-fxmss"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    const priorHolds = kctx.prior_holds as { id: string }[];
+    expect(priorHolds.map((h) => h.id)).toEqual([
+      "GRV-028417",
+      "GRV-026196",
+      "GRV-026187",
+      "GRV-025741",
+      "GRV-025738",
+    ]);
+    expect(priorHolds.map((h) => h.id)).not.toContain("GRV-025734");
+    expect(priorHolds.map((h) => h.id)).not.toContain("GRV-025732");
+    expect(kctx.total_holds).toBe(7);
+  });
+
+  it("surfaces multi-target GRV-* holds on secondary targets and ranks direct matches ahead of general topic holds", () => {
+    const spcSecondary = spcRec("wots", {
+      id: "SPC-wots",
+      baseline: "R1",
+      pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: BLOB, lines: "31-60" }],
+      links: [{ type: "part-of", target: "PIN-R1-bip" }],
+    });
+    // Multi-target GRV whose primaryTarget is COD-net-node-p2mr-witness (core-consensus),
+    // with a secondary about link to SPC-wots (core-protocol) — not in any SPC-wots topic.
+    const crossBucketGrv = makeGraveyard("GRV-026187", {
+      subject: "COD-net-node-p2mr-witness",
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB, lines: "10-20" }],
+      links: [{ type: "about", target: "SPC-wots" }],
+      created: "2026-12-14",
+    });
+    // General hold only on SPC-fxmss, with a newer created date
+    const generalOnlyGrv = makeGraveyard("GRV-028999", {
+      subject: "SPC-fxmss",
+      created: "2026-12-15",
+    });
+
+    // 1. Cross-bucket multi-target GRV: primaryTarget buckets it in core-consensus (not in SPC-wots matchedTopics),
+    //    yet it must still appear in prior_holds when a lease targets its secondary target SPC-wots.
+    const repoDet = minimalRepo({
+      nodes: [...minimalRepo().nodes, spcSecondary],
+      graveyard: [crossBucketGrv, generalOnlyGrv],
+    });
+    const atlasDet = buildKnowledgeAtlas(repoDet, { policy });
+    expect(atlasDet.topicsByTarget.get("SPC-wots") ?? []).toEqual([]);
+    const kctxDet = buildLeaseKnowledgeContext(atlasDet, {
+      taskId: "TASK-910247",
+      targets: ["SPC-wots"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    expect((kctxDet.prior_holds as { id: string }[]).map((h) => h.id)).toEqual(["GRV-026187"]);
+    expect(kctxDet.total_holds).toBe(1);
+
+    // 2. Shared authored TOP-* spanning both SPC-fxmss and SPC-wots: direct lookupTargets match (GRV-026188)
+    //    must rank ahead of general topic hold (GRV-028999) even though GRV-028999 is newer.
+    const sameStratumMultiGrv = makeGraveyard("GRV-026188", {
+      subject: "SPC-fxmss",
+      links: [{ type: "about", target: "SPC-wots" }],
+      created: "2026-12-14",
+    });
+    const topShared = rec<WebTopicFrontMatter>(
+      "web/topics/TOP-core-protocol-shared.md",
+      {
+        ...(common("TOP-core-protocol-shared", "web-topic") as unknown as CommonFrontMatter),
+        type: "web-topic",
+        stratum: "core-protocol",
+        targets: ["SPC-fxmss", "SPC-wots"],
+        themes: ["fxmss-wots"],
+        inputs_merkle_root: "0".repeat(64),
+        records: [
+          { id: "GRV-026188", sha256: recordContentSha256(sameStratumMultiGrv), state: "accepted" },
+          { id: "GRV-028999", sha256: recordContentSha256(generalOnlyGrv), state: "accepted" },
+        ],
+        links: [{ type: "about", target: "SPC-wots" }],
+      },
+      "## Scope\nShared topic.\n\n## What holds\n- [GRV-026188]\n- [GRV-028999]\n",
+    );
+    const repoAuthored = minimalRepo({
+      nodes: [...minimalRepo().nodes, spcSecondary, topShared as never],
+      graveyard: [sameStratumMultiGrv, generalOnlyGrv],
+    });
+    const atlasAuthored = buildKnowledgeAtlas(repoAuthored, { policy });
+    const kctxAuthored = buildLeaseKnowledgeContext(atlasAuthored, {
+      taskId: "TASK-910248",
+      targets: ["SPC-wots"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    expect((kctxAuthored.prior_holds as { id: string }[]).map((h) => h.id)).toEqual(["GRV-026188", "GRV-028999"]);
+    expect(kctxAuthored.total_holds).toBe(2);
+  });
+
+  it("threads live designations through validateContent into validateKnowledgeWeb for stale-merkle and stale-citation checks", () => {
+    const fnd1 = makeBundle("FND-000010", { authors: [99] });
+    const grv1 = makeGraveyard("GRV-000001", { authors: [42] });
+    const repoBase = minimalRepo({ findings: [fnd1], graveyard: [grv1] });
+    const atlasBase = buildKnowledgeAtlas(repoBase, { policy, computeAllShas: true });
+    const inputs = [
+      { id: "FND-000010", sha256: atlasBase.records.get("FND-000010")!.sha256, state: "in-review", severity: "medium" as const },
+      { id: "GRV-000001", sha256: atlasBase.records.get("GRV-000001")!.sha256, state: "accepted" },
+    ];
+    const topRec = rec<WebTopicFrontMatter>(
+      "web/topics/TOP-core-protocol-fxmss.md",
+      {
+        ...(common("TOP-core-protocol-fxmss", "web-topic") as unknown as CommonFrontMatter),
+        type: "web-topic",
+        stratum: "core-protocol",
+        targets: ["SPC-fxmss"],
+        themes: ["fxmss"],
+        inputs_merkle_root: computeInputsMerkleRoot(inputs),
+        records: inputs,
+        links: [{ type: "about", target: "SPC-fxmss" }],
+      },
+      "## Scope\nFXMSS checks.\n\n## What breaks\n- Leaf collision issue [FND-000010].\n\n## What holds\n- Leaf uniqueness held [GRV-000001].\n",
+    );
+    const repo = minimalRepo({ findings: [fnd1], graveyard: [grv1], nodes: [...repoBase.nodes, topRec as never] });
+
+    // Without live designations, FND-000010 is still in-review so TOP is fresh.
+    const withoutDes = validateContent(repo, policy);
+    expect(withoutDes.some((i) => i.rule === "web.stale-merkle")).toBe(false);
+    expect(withoutDes.some((i) => i.rule === "web.stale-citation")).toBe(false);
+
+    // With a live refuting designation, FND-000010 derives as refuted and both staleness flags fire.
+    const designations = new Map([
+      [
+        "FND-000010",
+        {
+          object: "FND-000010",
+          verdict: "invalid" as const,
+          severity: null,
+          duplicate_of: null,
+          effect: "decides" as const,
+          confirmed: true,
+          at: "2026-12-15T00:00:00Z",
+        },
+      ],
+    ]);
+    const withDes = validateContent(repo, policy, { designations });
+    expect(withDes.filter((i) => i.level === "error" && i.path.startsWith("web/"))).toEqual([]);
+    expect(withDes.some((i) => i.rule === "web.stale-merkle" && i.level === "flag")).toBe(true);
+    expect(withDes.some((i) => i.rule === "web.stale-citation" && i.level === "flag")).toBe(true);
+  });
+
+  it("buildFindingWeb builds a compact, bounded connected web of accepted findings with invariants, unprobed neighbors, and envelopes", () => {
+    const f1: FindingBundle = {
+      ...makeBundle("FND-000101", {
+        title: "Vulnerability in FXMSS counter rollback during signer restart",
+        summary: "Attacker can trigger stale counter state when flush lags.",
+        claimed_severity: "high",
+        targets: ["SPC-fxmss", "COD-net-node-p2mr-witness"],
+        pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB, lines: "12-20" }],
+        assumptions: ["Adversary triggers crash before fsync completes."],
+      }),
+      reviews: [
+        rec("findings/FND-000101/reviews/REV-000101.md", {
+          ...common("REV-000101", "review"),
+          subject: "FND-000101",
+          review_round: 1,
+          verdict: "valid",
+          reproduction: "reproduced",
+          severity_assessment: { level: "high", argument: "Reproduced counter drift" },
+        } as never),
+        rec("findings/FND-000101/reviews/REV-000102.md", {
+          ...common("REV-000102", "review", { authors: [2002] }),
+          subject: "FND-000101",
+          review_round: 1,
+          verdict: "valid",
+          reproduction: "reproduced",
+          severity_assessment: { level: "high", argument: "Confirmed independently" },
+        } as never),
+      ],
+      decisions: [
+        rec("findings/FND-000101/decisions/DEC-000101.md", {
+          ...common("DEC-000101", "decision", { authors: [1] }),
+          subject: "FND-000101",
+          kind: "acceptance",
+          outcome: "accepted",
+          verified_severity: "high",
+          reason: "Accepted.",
+        } as never),
+      ],
+    };
+    const f2: FindingBundle = {
+      ...makeBundle("FND-000102", {
+        title: "Missing witness canonicality check in interpreter loop",
+        summary: "Non-canonical witness stack passes p2mr check.",
+        claimed_severity: "medium",
+        targets: ["COD-net-node-p2mr-witness"],
+        pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB, lines: "30-45" }],
+        links: [{ type: "cites", target: "FND-000101" }],
+      }),
+      decisions: [
+        rec("findings/FND-000102/decisions/DEC-000102.md", {
+          ...common("DEC-000102", "decision", { authors: [1] }),
+          subject: "FND-000102",
+          kind: "acceptance",
+          outcome: "accepted",
+          verified_severity: "medium",
+          reason: "Accepted.",
+        } as never),
+      ],
+    };
+    // Still in-review finding: excluded by default, included when include_in_review=true
+    const f3 = makeBundle("FND-000103", {
+      title: "Unaccepted candidate on interpreter",
+      summary: "Pending review.",
+      claimed_severity: "low",
+      targets: ["COD-net-node-p2mr-witness"],
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB, lines: "46-50" }],
+    });
+    const grv = makeGraveyard("GRV-000101", {
+      title: "Tested sequential witness validation under exploit replay",
+      summary: "Held when counter persisted synchronously.",
+      subject: "COD-net-node-p2mr-witness",
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB, lines: "10-50" }],
+      what_was_tried: "Sequential interpreter replay",
+      where_it_broke: "Strict ordering rejected duplicate",
+    });
+    const unprobedNode = spcRec("wots-unprobed", {
+      id: "SPC-wots-unprobed",
+      baseline: "R1",
+      title: "SHRINCS.md: WOTS+C chain step rules",
+      summary: "Chain encoding rules adjacent to FXMSS.",
+      pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: BLOB, lines: "31-60" }],
+      links: [{ type: "depends-on", target: "SPC-fxmss" }],
+    });
+    const openTask = rec("tasks/TASK-000501.md", {
+      ...common("TASK-000501", "task"),
+      kind: "lead-research",
+      title: "Check witness budget accounting under RBF retries",
+      targets: ["COD-net-node-p2mr-witness"],
+      skill_track: "engineering",
+      min_tier: "T1",
+      priority: 20,
+      slots: 1,
+      points_basis: "by-outcome",
+    } as never);
+
+    const base = minimalRepo();
+    const repo = minimalRepo({
+      nodes: [...base.nodes, unprobedNode],
+      findings: [f1, f2, f3],
+      graveyard: [grv],
+      tasks: [openTask],
+    });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+
+    const web = buildFindingWeb(atlas, { target: "COD-net-node-p2mr-witness", depth: 1, siteOrigin: "https://shrincs.review" }, "BND-WEB") as {
+      totals: {
+        matching_findings: number;
+        accepted_findings: number;
+        in_review_findings: number;
+        returned_findings: number;
+        truncated: boolean;
+        connected_components: number;
+        adjacent_invariants_total: number;
+        open_questions_total: number;
+      };
+      findings: { id: string; path?: string; degree: number; component: number; title: { content: string }; summary?: { content: string }; assumptions?: { content: string }[] }[];
+      edges: { from: string; to: string; relation: string; via?: string }[];
+      clusters: {
+        components: { size: number; finding_ids: string[] }[];
+        by_anchor: { anchor_id: string; finding_count: number; invariant_count: number }[];
+        by_pin_path: { pin_path: string; finding_count: number; invariant_count: number }[];
+      };
+      inspiration_signals: {
+        boundary_invariants: { id: string; path?: string; pin_overlap: boolean; adjacent_findings: string[]; title: { content: string } }[];
+        unprobed_neighbors: { id: string; connected_to_anchors: string[] }[];
+        cross_stratum_bridges: { id: string; strata: string[] }[];
+        open_questions_on_anchors: { id: string }[];
+      };
+    };
+
+    // Accepted-only default excludes FND-000103
+    expect(web.totals.matching_findings).toBe(2);
+    expect(web.totals.accepted_findings).toBe(2);
+    expect(web.totals.in_review_findings).toBe(0);
+    expect(web.totals.truncated).toBe(false);
+    expect(web.findings.map((f) => f.id)).toEqual(["FND-000101", "FND-000102"]);
+    expect(web.findings[0]!.path).toBe("findings/FND-000101/finding.md");
+    expect(web.findings[0]!.degree).toBeGreaterThanOrEqual(2);
+    expect(web.totals.connected_components).toBe(1);
+    expect(web.clusters.components[0]!.finding_ids).toEqual(["FND-000101", "FND-000102"]);
+
+    // Direct cites-ticket edge + co-file shared-pin-path edge + anchor hub
+    expect(web.edges.some((e) => e.from === "FND-000102" && e.to === "FND-000101" && e.relation === "cites-ticket")).toBe(true);
+    expect(web.edges.some((e) => e.relation === "shared-pin-path" && e.via === "net-node:src/script/interpreter.cpp")).toBe(true);
+    expect(web.clusters.by_pin_path[0]).toMatchObject({ pin_path: "net-node:src/script/interpreter.cpp", finding_count: 2, invariant_count: 1 });
+    expect(web.clusters.by_anchor.some((a) => a.anchor_id === "COD-net-node-p2mr-witness" && a.finding_count === 2)).toBe(true);
+
+    // Inspiration signals: boundary invariant (same pinned file), unprobed 1-hop neighbor (SPC-wots-unprobed), cross-stratum bridge, open question
+    expect(web.inspiration_signals.boundary_invariants[0]).toMatchObject({
+      id: "GRV-000101",
+      path: "graveyard/GRV-000101.md",
+      pin_overlap: true,
+      adjacent_findings: ["FND-000101", "FND-000102"],
+    });
+    expect(web.inspiration_signals.unprobed_neighbors.some((n) => n.id === "SPC-wots-unprobed" && n.connected_to_anchors.includes("SPC-fxmss"))).toBe(true);
+    expect(web.inspiration_signals.cross_stratum_bridges.some((b) => b.id === "FND-000101" && b.strata.includes("core-protocol") && b.strata.includes("core-consensus"))).toBe(true);
+    expect(web.inspiration_signals.open_questions_on_anchors.map((q) => q.id)).toContain("TASK-000501");
+
+    // Envelopes & guardrail sanitization on all contributor prose
+    expect(isEnvelope(web.findings[0]!.title)).toBe(true);
+    expect(web.findings[0]!.title.content).not.toMatch(/\bvulnerability\b/i);
+    expect(web.findings[0]!.summary!.content).not.toMatch(/\battacker\b/i);
+    expect(web.findings[0]!.assumptions![0]!.content).not.toMatch(/\badversary\b/i);
+    expect(web.inspiration_signals.boundary_invariants[0]!.title.content).not.toMatch(/\bexploit\b/i);
+
+    // Context-budget truncation & include_in_review toggle
+    const bounded = buildFindingWeb(atlas, { target: "COD-net-node-p2mr-witness", include_in_review: true, max_findings: 1 }, "BND-WEB") as {
+      totals: { matching_findings: number; accepted_findings: number; in_review_findings: number; returned_findings: number; truncated: boolean };
+      context_budget: { narrow_if_truncated: string | null };
+    };
+    expect(bounded.totals.matching_findings).toBe(3);
+    expect(bounded.totals.in_review_findings).toBe(1);
+    expect(bounded.totals.returned_findings).toBe(1);
+    expect(bounded.totals.truncated).toBe(true);
+    expect(bounded.context_budget.narrow_if_truncated).toMatch(/max_findings/);
   });
 });

@@ -11,7 +11,7 @@ import { indexRepo } from "./graph.ts";
 import { err, type Issue } from "./issues.ts";
 import { lintContent } from "./lint-content.ts";
 import type {
-  AgentDeclaration, FollowUp, LeadFrontMatter, RecordFile, RepoContent, Severity, TaskKind,
+  AgentDeclaration, FollowUp, LeadFrontMatter, RecordFile, RepoContent, Severity, TaskKind, Tier,
 } from "./model.ts";
 import type { Policy } from "./policy.ts";
 import type { RecordCache } from "./record-cache.ts";
@@ -21,7 +21,7 @@ import { resolveThroughput, throughputGrant } from "./throughput.ts";
 
 /** Record kinds that may carry `follow_ups:` (the deliverables of area-review, lead-research, refute-attempt, review, graph-curation). */
 export const FOLLOW_UP_KINDS: readonly RecordKind[] = [
-  "finding", "review", "coverage", "graveyard", "concept", "spec-section", "code-location", "implementation",
+  "finding", "review", "coverage", "graveyard", "concept", "spec-section", "code-location", "implementation", "web-digest", "web-topic",
 ];
 
 export interface FollowUpPolicy {
@@ -49,24 +49,35 @@ export const DEFAULT_FOLLOW_UP_POLICY: FollowUpPolicy = {
 /** Synthetic-task subject prefix of a follow-up's auto task (ADR 0033): the subject is the derived lead ID. */
 export const FOLLOW_UP_SUBJECT_PREFIX = "LEAD-auto-";
 
+export interface AutoTaskFollowUpOptions {
+  /** Derived lead IDs that bypass `auto_tasks_per_person_per_day` (e.g. budgeted campaign waves). */
+  bypassDailyCapIds?: ReadonlySet<string>;
+  /** Derived lead IDs excluded from auto-tasking (e.g. tasks at or beyond `max_follow_up_depth`). */
+  excludeIds?: ReadonlySet<string>;
+}
+
 /**
  * ADR 0033: which open follow-ups become tasks on import. Proposed (not promoted) only; dedupe by normalised question
- * (first wins); at most `auto_tasks_per_person_per_day` per first asker per UTC day. Deterministic over the merged tree.
+ * (first wins); at most `auto_tasks_per_person_per_day` per first asker per UTC day unless bypassed by a campaign.
+ * Deterministic over the merged tree.
  */
-export function autoTaskFollowUps(leads: DerivedLead[], p: FollowUpPolicy): DerivedLead[] {
+export function autoTaskFollowUps(leads: DerivedLead[], p: FollowUpPolicy, opts?: AutoTaskFollowUpOptions): DerivedLead[] {
   if (!p.auto_task) return [];
   const seen = new Set<string>();
   const perDay = new Map<string, number>();
   const out: DerivedLead[] = [];
   for (const d of leads) {
     if (d.state !== "proposed") continue;
+    if (opts?.excludeIds?.has(d.id)) continue;
     const key = normaliseText(d.question) || normaliseText(d.title);
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    const day = `${d.credited[0] ?? "none"}|${d.created.slice(0, 10)}`;
-    const n = perDay.get(day) ?? 0;
-    if (n >= p.auto_tasks_per_person_per_day) continue;
-    perDay.set(day, n + 1);
+    if (!opts?.bypassDailyCapIds?.has(d.id)) {
+      const day = `${d.credited[0] ?? "none"}|${d.created.slice(0, 10)}`;
+      const n = perDay.get(day) ?? 0;
+      if (n >= p.auto_tasks_per_person_per_day) continue;
+      perDay.set(day, n + 1);
+    }
     out.push(d);
   }
   return out;
@@ -555,6 +566,8 @@ interface FollowUpMemo {
     leads: readonly RecordFile<unknown>[];
     findings: readonly RecordFile<unknown>[];
     findingDecisions: readonly (readonly RecordFile<unknown>[])[];
+    graveyard: readonly RecordFile<unknown>[];
+    coverage: readonly RecordFile<unknown>[];
     carriers: readonly RecordFile<unknown>[];
     nodeIds: readonly string[];
     issues: readonly Issue[];
@@ -585,12 +598,27 @@ const DAY_MS = 86_400_000;
  * allowed kinds, per-record cap, target resolution, dedupe, per-person rolling rate limit, content lint of the text,
  * and promotion rules (known IDs, promoted once, empty `asker_credit`).
  */
-export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?: { nodes: ReadonlyMap<string, unknown> }, cache?: RecordCache): Issue[] {
+export function validateFollowUps(
+  repo: RepoContent,
+  policy: Policy,
+  repoIndex?: { nodes: ReadonlyMap<string, unknown> },
+  cache?: RecordCache,
+  tiers?: ReadonlyMap<number, Tier>,
+): Issue[] {
   const p = followUpPolicy(policy);
   const all = carriers(repo, true);
   const index = (repoIndex ?? indexRepo(repo)).nodes;
   const policyKey = cache
-    ? JSON.stringify([p, policy.contentLint, policy.throughput ?? null, repo.governance?.throughput ?? null, repo.governance?.exceptions ?? null])
+    ? JSON.stringify([
+        p,
+        policy.contentLint,
+        policy.throughput ?? null,
+        policy.tiers ?? null,
+        repo.governance?.throughput ?? null,
+        repo.governance?.exceptions ?? null,
+        repo.governance?.maintainers ?? null,
+        tiers ? [...tiers.entries()] : null,
+      ])
     : "";
   const prev = cache ? FOLLOW_UP_MEMO.get(cache) : undefined;
   const tasksSame = !!prev && prev.policyKey === policyKey && sameRefs(repo.tasks, prev.tasks);
@@ -601,6 +629,8 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
       sameRefs(repo.leads, f.leads) &&
       repo.findings.length === f.findings.length &&
       repo.findings.every((b, i) => b.finding === f.findings[i] && sameRefs(b.decisions, f.findingDecisions[i]!)) &&
+      sameRefs(repo.graveyard, f.graveyard) &&
+      sameRefs(repo.coverage, f.coverage) &&
       sameRefs(carrierRecs, f.carriers) &&
       sameNodeIds(index, f.nodeIds)
     ) {
@@ -610,7 +640,9 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
   const out: Issue[] = [];
   for (const c of all) {
     if (!FOLLOW_UP_KINDS.includes(c.kind)) {
-      out.push(err(c.rec.path, "follow-up.not-allowed", `follow_ups: not allowed on ${c.kind} records (only ${FOLLOW_UP_KINDS.join(", ")})`));
+      if (c.follow_ups.length > 0) {
+        out.push(err(c.rec.path, "follow-up.not-allowed", `follow_ups: not allowed on ${c.kind} records (only ${FOLLOW_UP_KINDS.join(", ")})`));
+      }
       continue;
     }
     if (c.follow_ups.length > p.per_pr) out.push(err(c.rec.path, "follow-up.cap", `follow_ups: at most ${p.per_pr} per deliverable (has ${c.follow_ups.length})`));
@@ -622,6 +654,44 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
       const text = [e.title, e.question, typeof e.why === "string" ? e.why : ""].join("\n");
       out.push(...lintContent(text, c.rec.path, policy.contentLint).map((x) => ({ ...x, message: `follow_ups[${i}]: ${x.message}` })));
     });
+  }
+
+  // Per-task bounded follow-up counts (`follow_up_min` / `follow_up_max`) for campaign & fan-out tasks.
+  const boundedTasks = new Map<string, { id: string; min?: number; max?: number }>();
+  for (const t of repo.tasks) {
+    const min = typeof t.data.follow_up_min === "number" ? t.data.follow_up_min : undefined;
+    const max = typeof t.data.follow_up_max === "number" ? t.data.follow_up_max : undefined;
+    if (min !== undefined || max !== undefined) boundedTasks.set(t.data.id, { id: t.data.id, min, max });
+  }
+  if (boundedTasks.size > 0) {
+    const checkTaskBounds = (path: string, taskId: unknown, followUps: unknown, exemptMin = false) => {
+      if (typeof taskId !== "string") return;
+      const bounds = boundedTasks.get(taskId);
+      if (!bounds) return;
+      const count = Array.isArray(followUps) ? followUps.length : 0;
+      if (bounds.max !== undefined && count > bounds.max) {
+        out.push(err(path, "follow-up.max", `follow_ups: task ${bounds.id} allows at most ${bounds.max} follow-ups (has ${count})`));
+      }
+      if (!exemptMin && bounds.min !== undefined && bounds.min > 0 && count < bounds.min) {
+        out.push(err(path, "follow-up.min", `follow_ups: task ${bounds.id} requires at least ${bounds.min} follow-ups in front matter (has ${count})`));
+      }
+    };
+    for (const b of repo.findings) {
+      const redacted = b.decisions.some((d) => d.data.kind === "redaction" || d.data.outcome === "redacted");
+      if (redacted || b.withdrawal) continue;
+      checkTaskBounds(b.finding.path, b.finding.data.task, b.finding.data.follow_ups);
+    }
+    for (const g of repo.graveyard) {
+      const taskId = typeof g.data.task === "string"
+        ? g.data.task
+        : (typeof g.data.subject === "string" && g.data.subject.startsWith("TASK-") ? g.data.subject : undefined);
+      const reason = String(g.data.reason_code ?? "");
+      const exemptMin = reason === "duplicate" || reason === "out-of-scope";
+      checkTaskBounds(g.path, taskId, g.data.follow_ups, exemptMin);
+    }
+    for (const c of repo.coverage) {
+      checkTaskBounds(c.path, c.data.task, c.data.follow_ups);
+    }
   }
 
   const derived = deriveFollowUps(repo);
@@ -787,10 +857,12 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
       }
       const now = new Date(t);
       const grant = repo.governance ? throughputGrant(repo.governance, who, now) : null;
-      const tierKey = repo.governance ? (activeException(repo.governance, who, now)?.tier ?? "T1") : "T1";
-      const limit = grant?.active
-        ? (resolveThroughput(policy, tierKey, grant.grant.profile).follow_ups_per_window ?? p.per_person_window)
-        : p.per_person_window;
+      const isMaint = (repo.governance?.maintainers ?? []).some((m) => m.id === who);
+      const tierKey = isMaint ? "M" : (tiers?.get(who) ?? (repo.governance ? (activeException(repo.governance, who, now)?.tier ?? "T1") : "T1"));
+      const baseLimit = resolveThroughput(policy, tierKey, grant?.active ? grant.grant.profile : null).follow_ups_per_window ?? p.per_person_window;
+      // High-clip merged contributors earn dynamic follow-up headroom proportional to their merged deliverables on main.
+      const mergedCarrierCount = new Set(list.filter((_, k) => (times[k] ?? Number.NaN) <= t).map((x) => x.source)).size;
+      const limit = Math.max(baseLimit, mergedCarrierCount >= 10 ? mergedCarrierCount * p.per_pr * 2 : baseLimit);
       if (n > limit && !flagged.has(d.source_path)) {
         flagged.add(d.source_path);
         out.push(err(d.source_path, "follow-up.rate-limit", `u${who} has more than ${limit} follow-ups in ${p.window_days} days (${d.id} is number ${n})`));
@@ -822,6 +894,8 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
         leads: [...repo.leads],
         findings: repo.findings.map((b) => b.finding),
         findingDecisions: repo.findings.map((b) => [...b.decisions]),
+        graveyard: [...repo.graveyard],
+        coverage: [...repo.coverage],
         carriers: all.map((c) => c.rec),
         nodeIds: [...index.keys()],
         issues: Object.freeze([...out]),

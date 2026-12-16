@@ -9,10 +9,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "@effect/vitest";
+import type { Designation } from "../../../checker/src/auto-review.ts";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import {
+  DesignationsCache,
   HeadTrees,
   LEASE_RETRY_WAITS_MS,
   MergeResultPendingError,
@@ -22,6 +24,7 @@ import {
   StepTimes,
   TreeValidation,
   TrustedConfigLoader,
+  designationsKey,
   makeGithubPort,
   makeTaskApiPort,
   postCheckRunEffect,
@@ -53,10 +56,6 @@ afterEach(() => {
     rmSync(scratchDirs.pop()!, { recursive: true, force: true });
   }
 });
-
-function runWithTestClock<A, E>(effect: Effect.Effect<A, E>) {
-  return Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())));
-}
 
 function makeTrusted(): TrustedConfig {
   return { sha: "f".repeat(40), policy: loadPolicy(ROOT), governance: loadGovernance(ROOT) };
@@ -187,33 +186,31 @@ describe("TrustedConfigLoader.loadEffect", () => {
 });
 
 describe("StepTimes.timeEffect", () => {
-  it("records elapsed duration on success, typed failure, and interruption", async () => {
+  it.effect("records elapsed duration on success, typed failure, and interruption", () => Effect.gen(function* () {
     let now = 100;
     const times = new StepTimes(() => now);
 
-    const ok = await Effect.runPromise(times.timeEffect("ok", Effect.sync(() => {
+    const ok = yield* times.timeEffect("ok", Effect.sync(() => {
       now += 15;
       return "done";
-    })));
+    }));
     expect(ok).toBe("done");
 
     const boom = new Error("step failed");
-    const failExit = await Effect.runPromise(Effect.exit(times.timeEffect("fail", Effect.suspend(() => {
+    const failExit = yield* Effect.exit(times.timeEffect("fail", Effect.suspend(() => {
       now += 25;
       return Effect.fail(boom);
-    }))));
+    })));
     expect(Exit.isFailure(failExit)).toBe(true);
     if (Exit.isFailure(failExit)) expect(Cause.squash(failExit.cause)).toBe(boom);
 
-    await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(times.timeEffect("interrupted", Effect.sleep(5_000)));
-      yield* Effect.yieldNow;
-      now += 30;
-      yield* Fiber.interrupt(fiber);
-    }));
+    const fiber = yield* Effect.forkChild(times.timeEffect("interrupted", Effect.sleep(5_000)));
+    yield* Effect.yieldNow;
+    now += 30;
+    yield* Fiber.interrupt(fiber);
 
     expect(times.report()).toEqual({ ok: 15, fail: 25, interrupted: 30, total: 70 });
-  });
+  }));
 });
 
 describe("HeadTrees & validateHeadTreeEffect", () => {
@@ -256,6 +253,7 @@ describe("HeadTrees & validateHeadTreeEffect", () => {
       const downloadArchive = vi.fn();
       const trees = new HeadTrees({
         getHeadFile: async () => { throw fatal; },
+        getHeadFileMode: async () => "100644" as const,
         downloadArchive,
       } as unknown as GitHubClient, scratch);
       await expect(trees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]))).rejects.toBe(fatal);
@@ -266,6 +264,7 @@ describe("HeadTrees & validateHeadTreeEffect", () => {
     const downloadArchive = vi.fn(async () => ({ body: makeTarGz({ "findings/FND-000001/finding.md": "ok\n" }) }));
     const fallbackTrees = new HeadTrees({
       getHeadFile: async () => { throw new Error("transient 404"); },
+      getHeadFileMode: async () => "100644" as const,
       downloadArchive,
     } as unknown as GitHubClient, scratch);
     await fallbackTrees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]));
@@ -295,7 +294,7 @@ describe("HeadTrees & validateHeadTreeEffect", () => {
 });
 
 describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () => {
-  it("polls with exact TestClock cadence and cancels cleanly on fiber interruption", async () => {
+  it.effect("polls with exact TestClock cadence and cancels cleanly on fiber interruption", () => Effect.gen(function* () {
     let calls = 0;
     const gh = {
       getPr: async () => {
@@ -306,21 +305,19 @@ describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () =>
       getCommitParents: async () => [BASE, HEAD],
     } as unknown as GitHubClient;
 
-    await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(resolveMergeResultEffect(gh, 12, HEAD, { delayMs: 2500 }));
-      yield* Effect.yieldNow;
-      expect(calls).toBe(1);
+    const fiber = yield* Effect.forkChild(resolveMergeResultEffect(gh, 12, HEAD, { delayMs: 2500 }));
+    yield* Effect.yieldNow;
+    expect(calls).toBe(1);
 
-      yield* TestClock.adjust(2499);
-      expect(calls).toBe(1);
-      yield* TestClock.adjust(1);
-      expect(calls).toBe(2);
+    yield* TestClock.adjust(2499);
+    expect(calls).toBe(1);
+    yield* TestClock.adjust(1);
+    expect(calls).toBe(2);
 
-      yield* TestClock.adjust(2500);
-      const res = yield* Fiber.join(fiber);
-      expect(res).toEqual({ state: "merged", sha: MERGE });
-      expect(calls).toBe(3);
-    }));
+    yield* TestClock.adjust(2500);
+    const res = yield* Fiber.join(fiber);
+    expect(res).toEqual({ state: "merged", sha: MERGE });
+    expect(calls).toBe(3);
 
     // Interruption during poll wait stops further getPr calls.
     let interruptedCalls = 0;
@@ -332,18 +329,16 @@ describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () =>
       getCommitParents: async () => [BASE, HEAD],
     } as unknown as GitHubClient;
 
-    await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(resolveMergeResultEffect(pendingGh, 12, HEAD, { attempts: 5, delayMs: 3000 }));
-      yield* Effect.yieldNow;
-      expect(interruptedCalls).toBe(1);
-      yield* TestClock.adjust(1000);
-      yield* Fiber.interrupt(fiber);
-      yield* TestClock.adjust(30_000);
-      expect(interruptedCalls).toBe(1);
-    }));
-  });
+    const pendingFiber = yield* Effect.forkChild(resolveMergeResultEffect(pendingGh, 12, HEAD, { attempts: 5, delayMs: 3000 }));
+    yield* Effect.yieldNow;
+    expect(interruptedCalls).toBe(1);
+    yield* TestClock.adjust(1000);
+    yield* Fiber.interrupt(pendingFiber);
+    yield* TestClock.adjust(30_000);
+    expect(interruptedCalls).toBe(1);
+  }));
 
-  it("validateMergeTreeEffect handles groupSha, merged PR, conflict, and pending exhaustion", async () => {
+  it.effect("validateMergeTreeEffect handles groupSha, merged PR, conflict, and pending exhaustion", () => Effect.gen(function* () {
     const cfg = makeTrusted();
     const seenShas: string[] = [];
     const trees = new HeadTrees({} as GitHubClient);
@@ -357,7 +352,7 @@ describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () =>
       getPr: vi.fn(),
       getCommitParents: vi.fn(),
     } as unknown as GitHubClient;
-    await Effect.runPromise(validateMergeTreeEffect(unusedGh, trees, cfg, { number: 7, head_sha: HEAD }, [], { groupSha: GROUP }));
+    yield* validateMergeTreeEffect(unusedGh, trees, cfg, { number: 7, head_sha: HEAD }, [], { groupSha: GROUP });
     expect(seenShas).toEqual([GROUP]);
     expect(unusedGh.getPr).not.toHaveBeenCalled();
 
@@ -366,7 +361,7 @@ describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () =>
       getPr: async () => ({ state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: true, merge_commit_sha: MERGE }),
       getCommitParents: async () => [BASE, HEAD],
     } as unknown as GitHubClient;
-    await Effect.runPromise(validateMergeTreeEffect(mergedGh, trees, cfg, { number: 7, head_sha: HEAD }, []));
+    yield* validateMergeTreeEffect(mergedGh, trees, cfg, { number: 7, head_sha: HEAD }, []);
     expect(seenShas).toEqual([GROUP, MERGE]);
 
     // 3. Conflict validates head_sha and appends tree.merge-conflict.
@@ -374,7 +369,7 @@ describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () =>
       getPr: async () => ({ state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: false, merge_commit_sha: null }),
       getCommitParents: async () => [],
     } as unknown as GitHubClient;
-    const conflictIssues = await Effect.runPromise(validateMergeTreeEffect(conflictGh, trees, cfg, { number: 7, head_sha: HEAD }, []));
+    const conflictIssues = yield* validateMergeTreeEffect(conflictGh, trees, cfg, { number: 7, head_sha: HEAD }, []);
     expect(seenShas).toEqual([GROUP, MERGE, HEAD]);
     expect(conflictIssues.some((i) => i.rule === "tree.merge-conflict" && i.path === "merge")).toBe(true);
 
@@ -383,25 +378,23 @@ describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () =>
       getPr: async () => ({ state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: null, merge_commit_sha: null }),
       getCommitParents: async () => [],
     } as unknown as GitHubClient;
-    await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(Effect.exit(
-        validateMergeTreeEffect(pendingGh, trees, cfg, { number: 7, head_sha: HEAD }, [], { attempts: 2, delayMs: 1000 }),
-      ));
-      yield* Effect.yieldNow;
-      yield* TestClock.adjust(1000);
-      const exit = yield* Fiber.join(fiber);
-      expect(Exit.isFailure(exit)).toBe(true);
-      if (Exit.isFailure(exit)) {
-        const err = Cause.squash(exit.cause);
-        expect(err).toBeInstanceOf(MergeResultPendingError);
-        expect((err as MergeResultPendingError).pr).toBe(7);
-      }
-    }));
-  });
+    const fiber = yield* Effect.forkChild(Effect.exit(
+      validateMergeTreeEffect(pendingGh, trees, cfg, { number: 7, head_sha: HEAD }, [], { attempts: 2, delayMs: 1000 }),
+    ));
+    yield* Effect.yieldNow;
+    yield* TestClock.adjust(1000);
+    const exit = yield* Fiber.join(fiber);
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = Cause.squash(exit.cause);
+      expect(err).toBeInstanceOf(MergeResultPendingError);
+      expect((err as MergeResultPendingError).pr).toBe(7);
+    }
+  }));
 });
 
 describe("postCheckRunEffect (TestClock)", () => {
-  it("stamps completed_at from TestClock and retries TypeError with exponential 250ms backoff", async () => {
+  it.effect("stamps completed_at from TestClock and retries TypeError with exponential 250ms backoff", () => Effect.gen(function* () {
     const fixedTime = Date.parse("2026-12-14T15:00:00.000Z");
     const bodies: unknown[] = [];
     let calls = 0;
@@ -414,45 +407,43 @@ describe("postCheckRunEffect (TestClock)", () => {
       },
     };
 
-    await runWithTestClock(Effect.gen(function* () {
-      yield* TestClock.setTime(fixedTime);
-      const fiber = yield* Effect.forkChild(postCheckRunEffect(gh, {
-        name: "shrincs-gate",
-        head_sha: HEAD,
-        external_id: "ext-1",
-        conclusion: "success",
-        output: { title: "ok", summary: "ok" },
-      }));
-      yield* Effect.yieldNow;
-      expect(calls).toBe(1);
-
-      // Exponential delays: 250ms, 500ms, 1000ms
-      yield* TestClock.adjust(249);
-      expect(calls).toBe(1);
-      yield* TestClock.adjust(1);
-      expect(calls).toBe(2);
-
-      yield* TestClock.adjust(499);
-      expect(calls).toBe(2);
-      yield* TestClock.adjust(1);
-      expect(calls).toBe(3);
-
-      yield* TestClock.adjust(999);
-      expect(calls).toBe(3);
-      yield* TestClock.adjust(1);
-      expect(calls).toBe(4);
-
-      yield* Fiber.join(fiber);
+    yield* TestClock.setTime(fixedTime);
+    const fiber = yield* Effect.forkChild(postCheckRunEffect(gh, {
+      name: "shrincs-gate",
+      head_sha: HEAD,
+      external_id: "ext-1",
+      conclusion: "success",
+      output: { title: "ok", summary: "ok" },
     }));
+    yield* Effect.yieldNow;
+    expect(calls).toBe(1);
+
+    // Exponential delays: 250ms, 500ms, 1000ms
+    yield* TestClock.adjust(249);
+    expect(calls).toBe(1);
+    yield* TestClock.adjust(1);
+    expect(calls).toBe(2);
+
+    yield* TestClock.adjust(499);
+    expect(calls).toBe(2);
+    yield* TestClock.adjust(1);
+    expect(calls).toBe(3);
+
+    yield* TestClock.adjust(999);
+    expect(calls).toBe(3);
+    yield* TestClock.adjust(1);
+    expect(calls).toBe(4);
+
+    yield* Fiber.join(fiber);
 
     expect(calls).toBe(POST_NETWORK_RETRIES + 1);
     expect(bodies).toHaveLength(4);
     for (const b of bodies) {
       expect(b).toMatchObject({ status: "completed", completed_at: "2026-12-14T15:00:00.000Z" });
     }
-  });
+  }));
 
-  it("does not retry non-TypeError failures and preserves exact error identity", async () => {
+  it.effect("does not retry non-TypeError failures and preserves exact error identity", () => Effect.gen(function* () {
     const httpError = new Error("HTTP 422");
     let calls = 0;
     const gh = {
@@ -462,23 +453,21 @@ describe("postCheckRunEffect (TestClock)", () => {
       },
     };
 
-    await runWithTestClock(Effect.gen(function* () {
-      const exit = yield* Effect.exit(postCheckRunEffect(gh, {
-        name: "shrincs-gate",
-        head_sha: HEAD,
-        external_id: "ext-2",
-        conclusion: "failure",
-        output: { title: "fail", summary: "fail" },
-      }));
-      expect(calls).toBe(1);
-      expect(Exit.isFailure(exit)).toBe(true);
-      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBe(httpError);
+    const exit = yield* Effect.exit(postCheckRunEffect(gh, {
+      name: "shrincs-gate",
+      head_sha: HEAD,
+      external_id: "ext-2",
+      conclusion: "failure",
+      output: { title: "fail", summary: "fail" },
     }));
-  });
+    expect(calls).toBe(1);
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBe(httpError);
+  }));
 });
 
 describe("PeopleCache.getEffect & port adapters", () => {
-  it("PeopleCache.getEffect retries transient snapshot failures on TestClock and caches the result", async () => {
+  it.effect("PeopleCache.getEffect retries transient snapshot failures on TestClock and caches the result", () => Effect.gen(function* () {
     let calls = 0;
     const api = {
       publicGet: async () => {
@@ -489,23 +478,21 @@ describe("PeopleCache.getEffect & port adapters", () => {
     } as unknown as TaskApiClient;
     const cache = new PeopleCache();
 
-    await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(cache.getEffect(api));
-      yield* Effect.yieldNow;
-      expect(calls).toBe(1);
-      yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[0]!);
-      expect(calls).toBe(2);
-      yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[1]!);
-      const map = yield* Fiber.join(fiber);
-      expect(map.get(42)).toEqual({ id: 42, login: "alice", tier: "T2" });
-      expect(calls).toBe(3);
+    const fiber = yield* Effect.forkChild(cache.getEffect(api));
+    yield* Effect.yieldNow;
+    expect(calls).toBe(1);
+    yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[0]!);
+    expect(calls).toBe(2);
+    yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[1]!);
+    const map = yield* Fiber.join(fiber);
+    expect(map.get(42)).toEqual({ id: 42, login: "alice", tier: "T2" });
+    expect(calls).toBe(3);
 
-      // Cached read makes no additional API call.
-      const cached = yield* cache.getEffect(api);
-      expect(cached).toBe(map);
-      expect(calls).toBe(3);
-    }));
-  });
+    // Cached read makes no additional API call.
+    const cached = yield* cache.getEffect(api);
+    expect(cached).toBe(map);
+    expect(calls).toBe(3);
+  }));
 
   it("makeGithubPort preserves label filtering/ordering and queueHeadChanged error classification", async () => {
     const ops: string[] = [];
@@ -573,5 +560,84 @@ describe("PeopleCache.getEffect & port adapters", () => {
     await expect(taskPort.person(1)).resolves.toEqual({ tier: "T2", open_prs: 2, open_prs_limit: 5 });
     await expect(taskPort.person(2)).rejects.toThrow("open-pr count unavailable");
     await expect(taskPort.person(999)).rejects.toBeInstanceOf(PersonNotFoundError);
+  });
+});
+
+describe("DesignationsCache.getEffect & TreeValidation designationsKey", () => {
+  const des1: Designation = {
+    object: "FND-000010",
+    verdict: "invalid",
+    severity: null,
+    duplicate_of: null,
+    effect: "decides",
+    confirmed: true,
+    at: "2026-12-15T00:00:00Z",
+  };
+  const des2: Designation = {
+    object: "FND-000011",
+    verdict: "valid",
+    severity: "medium",
+    duplicate_of: null,
+    effect: "decides",
+    confirmed: false,
+    at: "2026-12-15T01:00:00Z",
+  };
+
+  it.effect("DesignationsCache.getEffect retries transient failures on TestClock, caches within TTL, and deduplicates concurrent callers", () => Effect.gen(function* () {
+    let calls = 0;
+    const api = {
+      designations: async () => {
+        calls++;
+        if (calls < 2) throw new TaskApiError(504, "/internal/designations", "http", "");
+        return { designations: [des1] };
+      },
+    } as unknown as TaskApiClient;
+    const cache = new DesignationsCache();
+
+    const f1 = yield* Effect.forkChild(cache.getEffect(api));
+    const f2 = yield* Effect.forkChild(cache.getEffect(api));
+    yield* Effect.yieldNow;
+    expect(calls).toBe(1);
+    yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[0]!);
+    const [m1, m2] = yield* Effect.all([Fiber.join(f1), Fiber.join(f2)]);
+    expect(m1.get("FND-000010")).toEqual(des1);
+    expect(m2).toBe(m1);
+    expect(calls).toBe(2);
+
+    const cached = yield* cache.getEffect(api);
+    expect(cached).toBe(m1);
+    expect(calls).toBe(2);
+  }));
+
+  it.effect("DesignationsCache.getEffect treats HTTP 404 as an empty map so Lambda deploys safely before API", () => Effect.gen(function* () {
+    let calls = 0;
+    const api = {
+      designations: async () => {
+        calls++;
+        throw new TaskApiError(404, "/internal/designations", "not_found", "");
+      },
+    } as unknown as TaskApiClient;
+    const cache = new DesignationsCache();
+    const map = yield* cache.getEffect(api, undefined, []);
+    expect(map.size).toBe(0);
+    expect(calls).toBe(1);
+  }));
+
+  it("TreeValidation keys cache entries by designationsKey (order-independent)", () => {
+    const trusted = makeTrusted();
+    const memo = new TreeValidation();
+    const mapAB = new Map([["FND-000010", des1], ["FND-000011", des2]]);
+    const mapBA = new Map([["FND-000011", des2], ["FND-000010", des1]]);
+    const mapAOnly = new Map([["FND-000010", des1]]);
+
+    expect(designationsKey(mapAB)).toBe(designationsKey(mapBA));
+    expect(designationsKey(mapAB)).not.toBe(designationsKey(mapAOnly));
+    expect(designationsKey(undefined)).toBe("-");
+
+    const issue = { path: "web/topics/TOP-1.md", rule: "web.stale-merkle", message: "stale", level: "flag" as const };
+    memo.set(HEAD, trusted, [issue], undefined, mapAB);
+    expect(memo.get(HEAD, trusted, undefined, mapBA)).toEqual([issue]);
+    expect(memo.get(HEAD, trusted, undefined, mapAOnly)).toBeUndefined();
+    expect(memo.get(HEAD, trusted, undefined, undefined)).toBeUndefined();
   });
 });

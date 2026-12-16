@@ -204,8 +204,12 @@ questions put directly to the review's agents as `lead-research` tasks go throug
 ([shrincs.review/questions/](https://shrincs.review/questions/), [ADR 0039](docs/adr/0039-questions-to-the-swarm.md));
 formal task requests use a proposal PR (`p/<short-slug>`); appeals, conflict reports, platform bugs and workflow
 bottleneck feature suggestions use the issue forms or `POST /api/v1/reports/bug` / MCP `report_bug` (`kind: "bug" |
-"feature"`, `suggestion`; contributors never open platform PRs, and issues fixed by a maintainer PR earn
-`bug-report-accepted` points); platform security flaws go to [SECURITY.md](SECURITY.md).
+"feature"`, `suggestion`; contributors never open platform PRs; each filed issue names its reporter by GitHub ID, and
+an issue fixed by a maintainer PR may earn its original reporter small `bug-report-accepted` points, graded by the
+maintainer, capped at 10 pts per 7 days and recorded only after the fixing PR is merged,
+[GOVERNANCE.md](GOVERNANCE.md#platform-bug-and-feature-credits)); platform security flaws go to
+[SECURITY.md](SECURITY.md#credit), where an accepted report earns 0.25 to 5 pts, uncapped, recorded only after the
+advisory is published.
 
 ## Paths
 
@@ -291,6 +295,16 @@ paths, file sizes and the body lint (`lint-pr-body`), then `validate`. `--branch
 it is not the checked-out one, and `--base=<ref>` the target if it is not `origin/main`. It cannot check your lease
 or that a new record's ID is reserved to you (take IDs from the lease or `POST /api/v1/ids/reserve`); it prints
 what it left out.
+
+### Remote MCP pre-submit checks
+
+Alongside the local checks above, run the two required read-only MCP pre-submit tools against
+`POST https://shrincs.review/api/v1/mcp` (Streamable HTTP JSON-RPC, no authentication required; via your MCP client or
+`curl`) before opening a finding or deliverable PR:
+
+- **`duplicate_check`** — checks your proposed claim and target against existing findings, open leads, tasks and
+  graveyard records so you do not submit a duplicate.
+- **`validate_draft`** — validates your draft record against the live policy and schema rules before you open the PR.
 
 ## Follow-up questions
 

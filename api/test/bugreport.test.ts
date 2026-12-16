@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { all } from "../src/db.ts";
 import { appendAudit } from "../src/audit.ts";
-import { BUG_LIMITS, fileBug, formatBody, redact, validateBug, type IssueFiler } from "../src/bugreport.ts";
+import { attributionLine, BUG_LIMITS, fileBug, formatBody, plusOneBody, plusOneMarker, redact, reporterOf, reportMarker, validateBug, type IssueFiler } from "../src/bugreport.ts";
 import { makeEnv, type TestEnv } from "./helpers.ts";
 
 const BUG = {
@@ -98,6 +98,30 @@ describe("bug report validation and redaction", () => {
     expect(body).toContain("`https://github.com/bitcoin/bips/pull/2407`");
     expect(body).toContain("shrincsnet/shrincs.review#12");
   });
+  it("does not redact ordinary 12-24 word lowercase English prose as a seed phrase, but still redacts BIP-39 mnemonics (#37375)", () => {
+    const prose16 = "result came after the release and reversal was still true for the second check today here";
+    const prose12 = "the api call returned error status after the lease check failed again";
+    const prose15 = "the server did not return any error body with the status code from the api";
+    const bip39_12 = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+    const bip39_24 = `${bip39_12} account accuse achieve acid acoustic acquire across act action actor actress actual`;
+    const { clean, removed } = redact(validateBug({
+      ...BUG,
+      steps: prose16,
+      expected: prose12,
+      actual: prose15,
+      environment: bip39_12,
+      workaround: bip39_24,
+    }));
+    expect(clean.steps).toBe(prose16);
+    expect(clean.expected).toBe(prose12);
+    expect(clean.actual).toBe(prose15);
+    expect(clean.environment).toBe("[removed: seed phrase]");
+    expect(clean.workaround).toBe("[removed: seed phrase]");
+    expect(removed.filter((r) => r.kind === "seed phrase")).toEqual([
+      { field: "environment", kind: "seed phrase", count: 1 },
+      { field: "workaround", kind: "seed phrase", count: 1 },
+    ]);
+  });
 });
 
 describe("POST /api/v1/reports/bug", () => {
@@ -142,9 +166,9 @@ describe("POST /api/v1/reports/bug", () => {
   it("reserves both daily limits before any concurrent provider can finish", async () => {
     const { env, filer } = await setup();
     const submit = (person: number, i: number) => fileBug(env.ctx, person, { ...BUG, title: `problem${i}` }, `req_${i}`, filer);
-    const mine = await Promise.allSettled(Array.from({ length: 10 }, (_, i) => submit(501, i)));
+    const mine = await Promise.allSettled(Array.from({ length: BUG_LIMITS.perPersonPerDay + 5 }, (_, i) => submit(501, i)));
     expect(mine.filter(r => r.status === "fulfilled")).toHaveLength(BUG_LIMITS.perPersonPerDay);
-    const global = await Promise.allSettled(Array.from({ length: BUG_LIMITS.globalPerDay }, (_, i) => submit(600 + i, 100 + i)));
+    const global = await Promise.allSettled(Array.from({ length: BUG_LIMITS.globalPerDay }, (_, i) => submit(600 + i, 1000 + i)));
     expect(global.filter(r => r.status === "rejected")).toHaveLength(BUG_LIMITS.perPersonPerDay);
     expect(filer.issues).toHaveLength(BUG_LIMITS.globalPerDay);
   });
@@ -212,6 +236,9 @@ describe("POST /api/v1/reports/bug", () => {
     expectRedactedCookie(j.body);
     expect(j.body).toContain("no state change recorded");
     expect(j.redacted).toContainEqual({ field: "actual", kind: "cookie or session", count: 1 });
+    expect(j.manual_selections).toEqual({ component: "leases", severity: "major", frequency: "always" });
+    expect(j.truncated_fields).toEqual([]);
+    expect(String(j.manual_note)).toMatch(/dropdowns ignore URL query parameters/i);
   });
   it("rate-limits per person per day", async () => {
     const { env, token } = await setup();
@@ -317,7 +344,13 @@ describe("MCP report_bug", () => {
       kind: "feature",
       title: "feature: api: Return open PR link directly from POST /api/v1/pulls",
       labels: ["kind:platform", "enhancement", "component:api"],
+      manual_selections: { component: "api" },
+      truncated_fields: [],
     });
+    expect(String(previewJson.manual_note)).toMatch(/dropdowns ignore URL query parameters/i);
+    expect(String(previewJson.form_url)).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=feature\.yml/);
+    expect(String(previewJson.form_url)).toContain("component=api");
+    expect(String(previewJson.form_url)).toContain("suggestion=Allow+fork-only");
     expect(String(previewJson.body)).toContain("### Suggestion");
 
     // Authenticated REST POST files with feature: prefix and ["kind:platform", "enhancement", "component:api"].
@@ -343,5 +376,268 @@ describe("MCP report_bug", () => {
     expect(dup.status).toBe(200);
     expect(await dup.json()).toMatchObject({ filed: false, issue_number: 1 });
     expect(filer.comments[0]?.body).toContain("**Suggestion:** Same workflow bottleneck");
+  });
+
+  it("retains >600-char steps/actual when within the 3600-char URL budget and reports truncated_fields when over budget (#37084, #37251)", async () => {
+    const { env } = await setup();
+    const steps667 = "step ".repeat(133) + "end";
+    const actual844 = "act! ".repeat(168) + "done";
+    const fitsRes = await call(env, {
+      ...BUG,
+      frequency: undefined,
+      steps: steps667,
+      actual: actual844,
+    });
+    expect(fitsRes.data?.manual_selections).toEqual({ component: "leases", severity: "major" });
+    expect(fitsRes.data?.truncated_fields).toEqual([]);
+    expect(String(fitsRes.data?.manual_note)).toMatch(/dropdowns ignore URL query parameters/i);
+    expect(String(fitsRes.data?.manual_note)).not.toMatch(/shortened or omitted/i);
+    const fitsUrl = new URL(String(fitsRes.data?.form_url));
+    expect(fitsUrl.toString().length).toBeLessThanOrEqual(3600);
+    expect(fitsUrl.searchParams.get("steps")).toBe(steps667);
+    expect(fitsUrl.searchParams.get("actual")).toBe(actual844);
+
+    const steps1800 = "step-line ".repeat(180).trim();
+    const expected1200 = "exp-line ".repeat(140).trim();
+    const actual1800 = "act-line ".repeat(180).trim();
+    const workaround400 = "work-line ".repeat(45).trim();
+    const overRes = await call(env, {
+      ...BUG,
+      steps: steps1800,
+      expected: expected1200,
+      actual: actual1800,
+      workaround: workaround400,
+    });
+    const overUrl = String(overRes.data?.form_url);
+    expect(overUrl.length).toBeLessThanOrEqual(3600);
+    expect(overRes.data?.truncated_fields).toEqual(
+      expect.arrayContaining(["steps", "expected", "actual", "workaround"]),
+    );
+    expect(String(overRes.data?.manual_note)).toMatch(/copy the full text from body/i);
+    expect(String(overRes.data?.body)).toContain(steps1800);
+    expect(String(overRes.data?.body)).toContain(actual1800);
+  });
+
+  it("marks outcome_uncertain with check_url when failure happens after create or comment is dispatched, but not before (#37243)", async () => {
+    const { env } = await setup();
+
+    // 1. Failure during search (before any write dispatch): outcome is NOT uncertain and no check_url.
+    const searchFailFiler: IssueFiler = {
+      hasIssuesWrite: async () => true,
+      searchOpenBugs: async () => { throw new Error("search 502"); },
+      create: vi.fn(async () => ({ number: 1, url: "https://github.com/shrincsnet/shrincs.review/issues/1" })),
+      comment: vi.fn(async () => ({ url: "x#1" })),
+    };
+    const beforeWrite = await fileBug(env.ctx, 501, BUG, "req_search_fail", searchFailFiler);
+    expect(beforeWrite).toMatchObject({
+      filed: false,
+      reason: "issue-filer-unavailable",
+      operator_step: "the reporter broker or GitHub did not answer; file this report by hand",
+    });
+    expect(beforeWrite.outcome_uncertain).toBeUndefined();
+    expect(beforeWrite.check_url).toBeUndefined();
+
+    // 2. Failure after issues.create is dispatched: outcome_uncertain: true + check_url + warning in operator_step.
+    const createFailFiler: IssueFiler = {
+      hasIssuesWrite: async () => true,
+      searchOpenBugs: async () => [],
+      create: async () => { throw new Error("gateway timeout after POST"); },
+      comment: vi.fn(async () => ({ url: "x#1" })),
+    };
+    const afterCreate = await fileBug(env.ctx, 501, BUG, "req_create_fail", createFailFiler);
+    expect(afterCreate).toMatchObject({
+      filed: false,
+      reason: "issue-filer-unavailable",
+      outcome_uncertain: true,
+    });
+    const createCheckUrl = new URL(String(afterCreate.check_url));
+    expect(createCheckUrl.origin + createCheckUrl.pathname).toBe(`https://github.com/${env.ctx.config.contentRepo}/issues`);
+    expect(createCheckUrl.searchParams.get("q")).toContain("is:issue is:open");
+    expect(createCheckUrl.searchParams.get("q")).toContain(String(afterCreate.title));
+    expect(String(afterCreate.operator_step)).toContain(String(afterCreate.check_url));
+    expect(String(afterCreate.operator_step)).toMatch(/may have already succeeded/i);
+
+    // 3. Failure after issues.comment is dispatched on a duplicate: outcome_uncertain: true + check_url.
+    const commentFailFiler: IssueFiler = {
+      hasIssuesWrite: async () => true,
+      searchOpenBugs: async () => [{
+        number: 42,
+        url: `https://github.com/${env.ctx.config.contentRepo}/issues/42`,
+        title: String(afterCreate.title),
+        labels: ["bug", `component:${BUG.component}`],
+      }],
+      create: vi.fn(async () => ({ number: 99, url: "unused" })),
+      comment: async () => { throw new Error("gateway timeout after comment POST"); },
+    };
+    const afterComment = await fileBug(env.ctx, 501, BUG, "req_comment_fail", commentFailFiler);
+    expect(afterComment).toMatchObject({
+      filed: false,
+      reason: "issue-filer-unavailable",
+      outcome_uncertain: true,
+    });
+    expect(String(afterComment.check_url)).toBe(String(afterCreate.check_url));
+    expect(String(afterComment.operator_step)).toContain(String(afterComment.check_url));
+    expect(String(afterComment.operator_step)).toMatch(/may have already succeeded/i);
+  });
+});
+
+describe("reporter attribution (bug credits)", () => {
+  const FEATURE = { kind: "feature", title: "Return open PR link directly from POST /api/v1/pulls", component: "api", severity: "minor", suggestion: "One call, no browser." };
+  const lines = (body: unknown) => String(body).split("\n");
+
+  it("formats the attribution line and both markers exactly", () => {
+    const r = reporterOf(501, "reporter-1");
+    expect(attributionLine(r, "BUG-abc")).toBe("**Reported by:** [`reporter-1`](https://github.com/reporter-1) (GitHub ID `501`) · report `BUG-abc`");
+    expect(reportMarker(r, "BUG-abc", "bug")).toBe("<!-- shrincs-report: v1 report=BUG-abc reporter_id=501 login=reporter-1 kind=bug -->");
+    expect(reportMarker(r, "BUG-abc", "feature")).toBe("<!-- shrincs-report: v1 report=BUG-abc reporter_id=501 login=reporter-1 kind=feature -->");
+    expect(plusOneMarker(r, "BUG-abc")).toBe("<!-- shrincs-report-plus-one: v1 report=BUG-abc reporter_id=501 login=reporter-1 -->");
+  });
+
+  it("falls back to `u<id>` without a link for anything that is not a GitHub login", () => {
+    for (const bad of [null, undefined, "", "-lead", "has space", "a".repeat(40), "x](https://evil)", "a`b", "x-->", "@someone", "名前"]) {
+      const r = reporterOf(77, bad);
+      expect(r.login).toBeNull();
+      expect(attributionLine(r, "BUG-x")).toBe("**Reported by:** `u77` (GitHub ID `77`) · report `BUG-x`");
+      expect(reportMarker(r, "BUG-x", "bug")).toBe("<!-- shrincs-report: v1 report=BUG-x reporter_id=77 login=u77 kind=bug -->");
+      expect(plusOneMarker(r, "BUG-x")).toBe("<!-- shrincs-report-plus-one: v1 report=BUG-x reporter_id=77 login=u77 -->");
+    }
+    expect(reporterOf(77, "a".repeat(39)).login).toBe("a".repeat(39));
+    expect(reporterOf(77, "A1-b").login).toBe("A1-b");
+  });
+
+  it("puts the attribution first and the marker last on a filed bug", async () => {
+    const { env, token, filer } = await setup();
+    const j = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: BUG })).json()) as Record<string, unknown>;
+    expect(j).toMatchObject({ filed: true });
+    const report = String(j.report);
+    expect(report).toMatch(/^BUG-/);
+    const body = lines(filer.issues[0]?.body);
+    expect(body[0]).toBe(`**Reported by:** [\`reporter1\`](https://github.com/reporter1) (GitHub ID \`501\`) · report \`${report}\``);
+    expect(body.at(-1)).toBe(`<!-- shrincs-report: v1 report=${report} reporter_id=501 login=reporter1 kind=bug -->`);
+    expect(String(filer.issues[0]?.body)).not.toContain("@reporter1");
+  });
+
+  it("attributes a filed feature with kind=feature", async () => {
+    const { env, token, filer } = await setup();
+    const j = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: FEATURE })).json()) as Record<string, unknown>;
+    expect(j).toMatchObject({ filed: true });
+    const body = lines(filer.issues[0]?.body);
+    expect(body[0]).toContain("[`reporter1`](https://github.com/reporter1) (GitHub ID `501`)");
+    expect(body.at(-1)).toBe(`<!-- shrincs-report: v1 report=${String(j.report)} reporter_id=501 login=reporter1 kind=feature -->`);
+  });
+
+  it("uses `u<id>` when the stored login is not a valid GitHub login or the person has no row", async () => {
+    const { env, filer } = await setup();
+    env.ctx.db.exec("UPDATE people SET login = 'evil](https://x) -->' WHERE id = 501");
+    const j = await fileBug(env.ctx, 501, BUG, "req_a", filer);
+    expect(lines(filer.issues[0]?.body)[0]).toBe(`**Reported by:** \`u501\` (GitHub ID \`501\`) · report \`${String(j.report)}\``);
+    expect(lines(filer.issues[0]?.body).at(-1)).toBe(`<!-- shrincs-report: v1 report=${String(j.report)} reporter_id=501 login=u501 kind=bug -->`);
+    const k = await fileBug(env.ctx, 777, { ...BUG, title: "another unrelated failure entirely" }, "req_b", filer);
+    expect(lines(filer.issues[1]?.body)[0]).toBe(`**Reported by:** \`u777\` (GitHub ID \`777\`) · report \`${String(k.report)}\``);
+    expect(String(filer.issues[1]?.body)).not.toContain("github.com/u777");
+  });
+
+  it("puts the reporter ID and a +1 marker on the duplicate comment", async () => {
+    const { env, token, filer } = await setup();
+    await env.req("POST", "/api/v1/reports/bug", { token, body: BUG });
+    const token2 = await env.signIn(509, "reporter9");
+    const dup = (await (await env.req("POST", "/api/v1/reports/bug", { token: token2, body: BUG })).json()) as Record<string, unknown>;
+    expect(dup).toMatchObject({ filed: false, duplicate_of: filer.issues[0]?.url });
+    const comment = String(filer.comments[0]?.body);
+    expect(lines(comment)[0]).toBe("+1 from `reporter9` (GitHub ID `509`) (major, always).");
+    expect(lines(comment).at(-1)).toBe(`<!-- shrincs-report-plus-one: v1 report=${String(dup.report)} reporter_id=509 login=reporter9 -->`);
+    expect(comment).not.toContain("shrincs-report: v1");
+  });
+
+  it("plusOneBody falls back to `u<id>` for an invalid login", () => {
+    const body = plusOneBody(reporterOf(42, "not valid"), "BUG-z", validateBug(BUG));
+    expect(lines(body)[0]).toBe("+1 from `u42` (GitHub ID `42`) (major, always).");
+    expect(lines(body).at(-1)).toBe("<!-- shrincs-report-plus-one: v1 report=BUG-z reporter_id=42 login=u42 -->");
+  });
+
+  it("leaves the unauthenticated preview without attribution or marker", async () => {
+    const { env } = await setup();
+    for (const args of [BUG, FEATURE]) {
+      const r = await env.req("POST", "/api/v1/mcp", { key: null, headers: { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" }, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "report_bug", arguments: args } } });
+      const data = JSON.parse(((await r.json()) as { result: { content: { text: string }[] } }).result.content[0]!.text) as Record<string, unknown>;
+      expect(data.filed).toBe(false);
+      expect(String(data.body)).not.toContain("Reported by");
+      expect(String(data.body)).not.toContain("shrincs-report");
+      expect(lines(data.body)[0]).toMatch(/^\*\*Component:\*\*/);
+    }
+  });
+
+  it("still redacts and neutralizes user fields in an attributed body and +1", async () => {
+    const { env, token, filer } = await setup();
+    const hostile = { ...REPORT_WITH_COOKIE, steps: "Ping @murchandamus and bitcoin/bips#2407 at https://github.com/bitcoin/bips/pull/2407" };
+    expect(await (await env.req("POST", "/api/v1/reports/bug", { token, body: hostile })).json()).toMatchObject({ filed: true });
+    expect(await (await env.req("POST", "/api/v1/reports/bug", { token, body: hostile })).json()).toMatchObject({ duplicate_of: filer.issues[0]?.url });
+    const body = String(filer.issues[0]?.body);
+    expect(lines(body)[0]).toMatch(/^\*\*Reported by:\*\* \[`reporter1`\]/);
+    expectRedactedCookie(body);
+    expect(body).toContain("@​murchandamus");
+    expect(body).toContain("bitcoin/bips#​2407");
+    expect(body).toContain("`https://github.com/bitcoin/bips/pull/2407`");
+    expectRedactedCookie(filer.comments[0]?.body);
+  });
+
+  it("labels trusted-reporter issues and waives per-person daily report and +1 limits while keeping per-issue dedupe", async () => {
+    const { env, filer } = await setup();
+    const today = env.ctx.now().toISOString().slice(0, 10);
+    const tomorrow = new Date(env.ctx.now().getTime() + 86_400_000).toISOString().slice(0, 10);
+    env.ctx.governance = {
+      ...env.ctx.governance,
+      trusted_reporters: [
+        { id: 289396684, login: "MrHodlX", reason: "trusted", granted_by: "Rob1Ham", granted_at: today, expires: tomorrow },
+      ],
+    };
+    const trustedTok = await env.signIn(289396684, "MrHodlX");
+
+    // Bug and feature reports carry the `trusted-reporter` label.
+    const bugRes = await env.req("POST", "/api/v1/reports/bug", { token: trustedTok, body: BUG });
+    expect(bugRes.status).toBe(200);
+    expect(filer.issues[0]?.labels).toEqual(["bug", "reported-via-api", "component:leases", "trusted-reporter"]);
+
+    const featRes = await env.req("POST", "/api/v1/reports/bug", { token: trustedTok, body: FEATURE });
+    expect(featRes.status).toBe(200);
+    expect(filer.issues[1]?.labels).toEqual(["kind:platform", "enhancement", "component:api", "trusted-reporter"]);
+
+    // Exceeding BUG_LIMITS.perPersonPerDay (25) still succeeds for an active trusted reporter.
+    for (let i = 0; i < BUG_LIMITS.perPersonPerDay; i++) {
+      const r = await env.req("POST", "/api/v1/reports/bug", {
+        token: trustedTok,
+        body: { ...BUG, title: `Incident case${i} topic${i} failure${i} detail${i}` },
+      });
+      expect(r.status, `report ${i}`).toBe(200);
+      expect(await r.json()).toMatchObject({ filed: true });
+    }
+    expect(filer.issues.length).toBe(BUG_LIMITS.perPersonPerDay + 2);
+
+    // Per-person +1 limit is waived across distinct open issues, while duplicate +1 on the same issue today is still skipped.
+    env.clock.advance(61_000);
+    const otherTok = await env.signIn(511, "reporter11");
+    for (let i = 0; i < BUG_LIMITS.plusOnePerPersonPerDay + 1; i++) {
+      if (i > 0 && i % 20 === 0) env.clock.advance(61_000);
+      const t = `Shared outage beta${i} route${i} timeout${i} shard${i}`;
+      filer.issues.push({ number: 1000 + i, url: `https://github.com/shrincsnet/shrincs.review/issues/${1000 + i}`, title: `bug: api: ${t}`, body: "", labels: ["bug", "reported-via-api", "component:api"] });
+      const dup = await env.req("POST", "/api/v1/reports/bug", { token: trustedTok, body: { ...BUG, component: "api", title: t } });
+      expect(dup.status).toBe(200);
+      expect(await dup.json()).toMatchObject({ filed: false, comment_skipped: null });
+    }
+    // Second +1 on the exact same issue on the same day is still skipped with the trusted-reporter message.
+    const sameAgain = await env.req("POST", "/api/v1/reports/bug", {
+      token: trustedTok,
+      body: { ...BUG, component: "api", title: "Shared outage beta0 route0 timeout0 shard0" },
+    });
+    expect(sameAgain.status).toBe(200);
+    expect(await sameAgain.json()).toMatchObject({ filed: false, comment_url: null, comment_skipped: "rate-limited: one +1 per issue per day" });
+
+    // Non-trusted reporter does not get the trusted-reporter label.
+    const normalRes = await env.req("POST", "/api/v1/reports/bug", {
+      token: otherTok,
+      body: { ...BUG, title: "Regular reporter issue without trusted label" },
+    });
+    expect(normalRes.status).toBe(200);
+    expect(filer.issues.at(-1)?.labels).toEqual(["bug", "reported-via-api", "component:leases"]);
   });
 });

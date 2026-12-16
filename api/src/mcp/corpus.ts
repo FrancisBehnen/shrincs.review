@@ -1,17 +1,18 @@
 // Read-only index over the API's last import of main (ctx.repo) for the MCP server (ADR 0029).
 // No second data path: records come from the same RepoContent the API imported at start/after each merge, and tasks
 // from the same DB rows the public /tasks route serves. Built once per imported repo object and cached.
-import { designationLookup, publicDesignation, type DesignationRow } from "../autoreview.ts";
+import { createHash } from "node:crypto";
+import { publicDesignation, type DesignationRow } from "../autoreview.ts";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  buildKnowledgeAtlas, deriveAll, deriveFollowUps, defaultContext, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
+  buildKnowledgeAtlas, deriveAll, deriveFollowUps, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
 } from "@shrincs/checker";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Ctx } from "../context.ts";
 import { runSqlRead } from "../sqlite-reads.ts";
-import { escalationClosedLookup } from "../tasks.ts";
+import { deriveCtx } from "../tasks.ts";
 
 /** Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP). */
 export const ENTRY_KINDS = ["finding", "review", "decision", "lead", "follow-up", "graveyard", "coverage", "task", "node", "pin"] as const;
@@ -74,17 +75,38 @@ interface StaticCorpus {
 const staticCache = new WeakMap<RepoContent, StaticCorpus>();
 const cache = new WeakMap<RepoContent, { c: Corpus; dver: string }>();
 function designationVersion(ctx: Ctx): string {
-  const r = runSqlRead(
+  const rows = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const [row] = yield* sql<{ n: number; m: string | null; c: string | null }>`
-        SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations
+      return yield* sql<{
+        object: string;
+        verdict: string;
+        severity: string | null;
+        effect: string;
+        confirmed_at: string | null;
+        prover_verified_at: string | null;
+        at: string;
+      }>`
+        SELECT object, verdict, severity, effect, confirmed_at, prover_verified_at, at
+        FROM designations
+        ORDER BY object
       `;
-      return row;
     }),
   );
-  return `${r?.n ?? 0}:${r?.m ?? ""}:${r?.c ?? ""}`;
+  let maxAt = "";
+  let maxConfirmed = "";
+  let maxProver = "";
+  const hash = createHash("sha256");
+  for (const r of rows) {
+    if (r.at > maxAt) maxAt = r.at;
+    if (r.confirmed_at && r.confirmed_at > maxConfirmed) maxConfirmed = r.confirmed_at;
+    if (r.prover_verified_at && r.prover_verified_at > maxProver) maxProver = r.prover_verified_at;
+    hash.update(
+      `${r.object}\0${r.verdict}\0${r.severity ?? ""}\0${r.effect}\0${r.confirmed_at ?? ""}\0${r.prover_verified_at ?? ""}\0${r.at}\n`,
+    );
+  }
+  return `${rows.length}:${maxAt}:${maxConfirmed}:${maxProver}:${hash.digest("hex")}`;
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -99,6 +121,26 @@ function mk(p: Partial<Entry> & Pick<Entry, "id" | "kind">): Entry {
     type: p.kind, path: null, baseline: null, state: null, severity: null, created: "", updated: "", authors: [], targets: [], links: [], pins: [],
     trusted: false, facts: {}, ...p, text,
   };
+}
+
+const textSources = new WeakMap<object, object>();
+
+/** The shared, frozen record an entry's text was made from. The same record always gives the same text. */
+export function textSource(text: Entry["text"]): object | undefined {
+  return textSources.get(text);
+}
+
+interface BodySource {
+  readonly body: string;
+}
+
+/**
+ * `text` with a `body` field that reads the record's body on access. On the API host bodies are kept on disk
+ * (LeanRecordCache); copying them here would bring all of them back into the heap.
+ */
+function withBody(text: Record<string, string>, rec: BodySource): Record<string, string> {
+  if (Object.isFrozen(rec)) textSources.set(text, rec);
+  return Object.defineProperty(text, "body", { enumerable: true, get: () => rec.body });
 }
 
 function common(d: Record<string, unknown>) {
@@ -149,41 +191,42 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
     put(mk({
       id: String(d.id), kind: "finding", type: "finding", path: b.finding.path, ...common(d),
       state: "intake", severity: str(d.claimed_severity),
-      text: { title: str(d.title), summary: str(d.summary), claim: str(d.claim), body: b.finding.body },
+      text: withBody({ title: str(d.title), summary: str(d.summary), claim: str(d.claim) }, b.finding),
       facts: {
         finding_type: d.finding_type, claimed_severity: d.claimed_severity, verified_severity: null, task: d.task,
+        lease: typeof d.lease === "string" && d.lease ? d.lease : null,
         review_round: 1, reviews: b.reviews.map((r) => r.data.id), decisions: b.decisions.map((x) => x.data.id),
         evidence: b.evidence, withdrawn: !!b.withdrawal, duplicate_of: null, designation: null,
       },
     }));
-    for (const r of b.reviews) putReview(r.data as unknown as Record<string, unknown>, r.path, r.body);
-    for (const x of b.decisions) putDecision(x.data as unknown as Record<string, unknown>, x.path, x.body);
+    for (const r of b.reviews) putReview(r.data as unknown as Record<string, unknown>, r.path, r);
+    for (const x of b.decisions) putDecision(x.data as unknown as Record<string, unknown>, x.path, x);
   }
-  function putReview(d: Record<string, unknown>, path: string, body: string) {
+  function putReview(d: Record<string, unknown>, path: string, rec: BodySource) {
     const sev = (d.severity_assessment as { level?: string } | undefined)?.level ?? null;
     put(mk({
       id: String(d.id), kind: "review", type: "review", path, ...common(d), targets: [str(d.subject), ...strs(d.targets)].filter(Boolean),
       state: str(d.verdict) || null, severity: sev,
-      text: { title: str(d.title), summary: str(d.summary), narrower_claim: str(d.narrower_claim), body },
+      text: withBody({ title: str(d.title), summary: str(d.summary), narrower_claim: str(d.narrower_claim) }, rec),
       facts: { subject: d.subject, verdict: d.verdict, reproduction: d.reproduction, review_round: d.review_round, duplicate_of: d.duplicate_of ?? null },
     }));
   }
-  function putDecision(d: Record<string, unknown>, path: string, body: string) {
+  function putDecision(d: Record<string, unknown>, path: string, rec: BodySource) {
     put(mk({
       id: String(d.id), kind: "decision", type: "decision", path, ...common(d), targets: [str(d.subject)].filter(Boolean), state: str(d.outcome) || null,
       severity: str(d.verified_severity) || null,
-      text: { title: str(d.title), summary: str(d.summary), reason: str(d.reason), body },
+      text: withBody({ title: str(d.title), summary: str(d.summary), reason: str(d.reason) }, rec),
       facts: { subject: d.subject, decision_kind: d.kind, outcome: d.outcome },
     }));
   }
-  for (const r of repo.reviews) putReview(r.data as unknown as Record<string, unknown>, r.path, r.body);
-  for (const x of repo.decisions) putDecision(x.data as unknown as Record<string, unknown>, x.path, x.body);
+  for (const r of repo.reviews) putReview(r.data as unknown as Record<string, unknown>, r.path, r);
+  for (const x of repo.decisions) putDecision(x.data as unknown as Record<string, unknown>, x.path, x);
 
   for (const l of repo.leads) {
     const d = l.data as unknown as Record<string, unknown>;
     put(mk({
       id: String(d.id), kind: "lead", type: "lead", path: l.path, ...common(d), state: str(d.state) || null,
-      text: { title: str(d.title), summary: str(d.summary), hypothesis: str(d.hypothesis), body: l.body },
+      text: withBody({ title: str(d.title), summary: str(d.summary), hypothesis: str(d.hypothesis) }, l),
       facts: { suggested_kind: d.suggested_kind, resulting_tasks: strs(d.resulting_tasks), resulting_findings: strs(d.resulting_findings), from_follow_ups: strs(d.from_follow_ups) },
     }));
   }
@@ -201,8 +244,8 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
     put(mk({
       id: String(d.id), kind: "graveyard", type: "graveyard", path: g.path, ...common(d), targets: [str(d.subject), ...strs(d.targets)].filter(Boolean),
       state: str(d.kind) || null,
-      text: { title: str(d.title), summary: str(d.summary), what_was_tried: str(d.what_was_tried), where_it_broke: str(d.where_it_broke), reusable_parts: str(d.reusable_parts), body: g.body },
-      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject },
+      text: withBody({ title: str(d.title), summary: str(d.summary), what_was_tried: str(d.what_was_tried), where_it_broke: str(d.where_it_broke), reusable_parts: str(d.reusable_parts) }, g),
+      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject, lease: typeof d.lease === "string" && d.lease ? d.lease : null },
     }));
   }
   for (const cv of repo.coverage) {
@@ -210,7 +253,7 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
     const fnd = strs(d.findings);
     put(mk({
       id: String(d.id), kind: "coverage", type: "coverage", path: cv.path, ...common(d), state: fnd.length ? "produced-findings" : "null-result",
-      text: { title: str(d.title), summary: str(d.summary), body: cv.body },
+      text: withBody({ title: str(d.title), summary: str(d.summary) }, cv),
       facts: { task: d.task, lease: d.lease, findings: fnd },
     }));
   }
@@ -227,7 +270,7 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
     const d = n.data as unknown as Record<string, unknown>;
     put(mk({
       id: String(d.id), kind: "node", type: str(d.type) || "node", path: n.path, ...common(d), state: null,
-      text: { title: str(d.title), summary: str(d.summary), body: n.body },
+      text: withBody({ title: str(d.title), summary: str(d.summary) }, n),
       facts: { designation: null },
     }));
   }
@@ -281,26 +324,34 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
 function build(ctx: Ctx, repo: RepoContent): Corpus {
   const base = buildStatic(ctx, repo);
   const entries = new Map(base.entries);
-  const incoming = new Map<string, Set<string>>();
-  for (const [k, s] of base.incoming) incoming.set(k, new Set(s));
+  // Copy-on-write per key so rebuilding on designation changes does not clone every incoming Set in base.
+  const incoming = new Map<string, Set<string>>(base.incoming);
+  const clonedIncoming = new Set<string>();
 
-  const derived = deriveAll(repo, { ...defaultContext(ctx.policy, repo, ctx.now()), designation: designationLookup(ctx), escalationClosed: escalationClosedLookup(ctx, repo) });
+  const derived = deriveAll(repo, deriveCtx(ctx, repo));
   const outcomes = new Map(derived.findings.map((o) => [o.id, o]));
 
-  // Bulk-fetch synthetic follow-up tasks and designations in two SQLite queries instead of N+1 per-record queries.
+  // Bulk-fetch synthetic follow-up tasks, repo task states, and designations in three SQLite queries instead of N+1 per-record queries.
   const fuTaskBySubject = new Map<string, { id: string; state: string }>();
   try {
     const rows = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return yield* sql<{ id: string; base_state: string; subject: string }>`
-          SELECT id, base_state, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL
+        return yield* sql<{ id: string; base_state: string; subject: string | null; synthetic: number }>`
+          SELECT id, base_state, subject, synthetic FROM tasks WHERE synthetic = 0 OR (synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL)
         `;
       }),
     );
     for (const row of rows) {
-      fuTaskBySubject.set(row.subject, { id: row.id, state: row.base_state });
+      if (row.synthetic === 1 && row.subject) {
+        fuTaskBySubject.set(row.subject, { id: row.id, state: row.base_state });
+      } else if (row.synthetic === 0) {
+        const prevTask = entries.get(row.id);
+        if (prevTask && prevTask.kind === "task" && prevTask.state !== row.base_state) {
+          entries.set(row.id, { ...prevTask, state: row.base_state });
+        }
+      }
     }
   } catch {
     // empty/uninitialized db fallback
@@ -336,7 +387,7 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
         verified_severity: o?.verified_severity ?? null,
         review_round: o?.review_round ?? 1,
         duplicate_of: o?.duplicate_of ?? null,
-        designation: publicDesignation(designationByObject.get(id)),
+        designation: publicDesignation(designationByObject.get(id), b.finding.data.claimed_severity),
       },
     });
   }
@@ -365,7 +416,15 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
     entries.set(e.id, e);
     for (const t of e.targets) {
       let s = incoming.get(t);
-      if (!s) incoming.set(t, (s = new Set()));
+      if (!s) {
+        s = new Set();
+        incoming.set(t, s);
+        clonedIncoming.add(t);
+      } else if (!clonedIncoming.has(t)) {
+        s = new Set(s);
+        incoming.set(t, s);
+        clonedIncoming.add(t);
+      }
       s.add(e.id);
     }
   }
@@ -400,16 +459,34 @@ function hasWord(lower: string, tok: string): boolean {
   return false;
 }
 
+/**
+ * Query tokens scored per entry. Each token is a full scan of every entry's text on the shared event loop, and the
+ * MCP tools are unauthenticated: 250 distinct 3-letter words in a `context_pack` question took 6.5 s per call.
+ */
+export const MAX_QUERY_TOKENS = 16;
+
 /** Score an entry against a query token set (title hits weigh 3, other text 1; exact ID match wins). */
 export function score(e: Entry, q: Set<string>, raw: string): number {
   if (raw && e.id.toLowerCase() === raw.toLowerCase()) return 1000;
   if (q.size === 0) return 0;
   const lowerTitle = (e.text.title ?? "").toLowerCase();
-  const lowerAll = `${e.id} ${Object.values(e.text).join("\n")}`.toLowerCase();
+  // The body is read last, and only for a token that the ID and the short fields do not contain.
+  let lowerShort: string | undefined;
+  let lowerBody: string | undefined;
+  const inShort = (t: string) => hasWord((lowerShort ??= `${e.id} ${Object.keys(e.text).filter((k) => k !== "body").map((k) => e.text[k]).join("\n")}`.toLowerCase()), t);
+  const inBody = (t: string) => hasWord((lowerBody ??= (e.text.body ?? "").toLowerCase()), t);
   let s = 0;
+  let n = 0;
   for (const t of q) {
+    if (++n > MAX_QUERY_TOKENS) break;
     if (lowerTitle && hasWord(lowerTitle, t)) s += 3;
-    else if (hasWord(lowerAll, t)) s += 1;
+    else if (inShort(t) || inBody(t)) s += 1;
   }
   return s;
+}
+
+/** `score` as a lookup over the whole corpus: from the word index on a read worker, entry by entry elsewhere. */
+export function scorer(ctx: Ctx, c: Corpus, q: Set<string>, raw: string): (e: Entry) => number {
+  const scores = ctx.searchIndex?.scores(c.entries, q, raw);
+  return scores ? (e) => scores.get(e.id) ?? 0 : (e) => score(e, q, raw);
 }

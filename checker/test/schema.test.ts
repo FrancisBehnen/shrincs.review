@@ -133,6 +133,11 @@ describe("review schema", () => {
     const r = reviewRec("FND-000001", 2, "valid");
     expect(rules("review", r.path, { ...r.data, subject_blob_sha: "abc" })).toContain("schema.format");
   });
+  it("accepts optional task TASK-ID without unknown-field flag (#37537)", () => {
+    const r = reviewRec("FND-000001", 2, "valid");
+    expect(validateRecord("review", rec(r.path, { ...r.data, task: "TASK-000042" }))).toEqual([]);
+    expect(rules("review", r.path, { ...r.data, task: "FND-000001" })).toContain("schema.format");
+  });
 });
 
 describe("decision, withdrawal, task, lead, graveyard", () => {
@@ -269,6 +274,12 @@ describe("governance yaml", () => {
       conflicts: [{ relationship: "author", source: "paper", date: "2026-12-01" }],
     } as never);
     expect(bad.map((i) => i.rule).sort()).toEqual(["governance.conflict-party", "schema.range"]);
+  });
+  it("a conflicts entry with a login needs the account's numeric id (a login can be renamed)", () => {
+    const entry = { login: "someone", relationship: "author", source: "paper", date: "2026-12-01" };
+    const rules = (conflicts: unknown[]) => validateGovernance({ maintainers: [], badges: [], exceptions: [], conflicts } as never).map((i) => i.rule);
+    expect(rules([entry])).toEqual(["governance.conflict-login-without-id"]);
+    expect(rules([{ ...entry, id: 7 }])).toEqual([]);
   });
 });
 

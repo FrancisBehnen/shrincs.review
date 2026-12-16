@@ -18,6 +18,8 @@ export interface SweepCheckRun {
   conclusion: string | null;
   started_at: string;
   app: { slug: string } | null;
+  /** `shrincs-gate` sets `pr:<number>`: a head commit can belong to several PRs, each with its own verdict. */
+  external_id?: string | null;
   /** `shrincs-gate` writes `reasons: <codes>` into its summary (REQ-577: structured fields only). */
   output?: { summary?: string | null } | null;
 }
@@ -34,8 +36,11 @@ export interface SweeperGithubPort {
   listPulls(q: { state: "open"; per_page: number; page: number }): Promise<SweepPull[]>;
   /** GET /repos/{o}/{r}/pulls/{n} (mergeability only). */
   getPull(n: number): Promise<{ mergeable: boolean | null; mergeable_state: string }>;
-  /** GET /repos/{o}/{r}/commits/{ref}/check-runs?check_name= */
-  listCheckRunsForRef(ref: string, q: { check_name: string }): Promise<SweepCheckRun[]>;
+  /**
+   * GET /repos/{o}/{r}/commits/{ref}/check-runs?check_name=&filter=all&per_page=&page= : every run of the check on
+   * the commit, not only the latest (the gate posts a new run on each re-evaluation; staleness counts from the first).
+   */
+  listCheckRunsForRef(ref: string, q: { check_name: string; per_page: number; page: number }): Promise<SweepCheckRun[]>;
   /** POST /repos/{o}/{r}/issues/{n}/labels */
   addLabels(n: number, labels: string[]): Promise<void>;
   /** DELETE /repos/{o}/{r}/issues/{n}/labels/{name} */

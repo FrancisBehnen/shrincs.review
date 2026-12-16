@@ -79,6 +79,8 @@ describe("points-10 API hardening: settlement history, T2 null-result exclusion,
     await env.signIn(8103, "secondAcctRev");
     await env.signIn(8104, "violationRev");
     await env.signIn(8105, "honestRev");
+    await env.signIn(8106, "honestRev2");
+    await env.signIn(8107, "honestRev3");
 
     setControl(env.ctx, "cluster:test-ring", { members: [8101, 8102] }, "ring", "u1");
     env.ctx.governance.conflicts.push({
@@ -95,11 +97,12 @@ describe("points-10 API hardening: settlement history, T2 null-result exclusion,
 
     const repo: RepoContent = {
       ...env.ctx.repo!,
-      findings: [makeSimpleFindingBundle("FND-810001", 8101, [8102, 8103, 8104, 8105])],
+      // Linked reviews also leave quorum (DeriveContext.notCounted), so three honest reviews carry the finding.
+      findings: [makeSimpleFindingBundle("FND-810001", 8101, [8102, 8103, 8104, 8105, 8106, 8107])],
     };
     const drafts = desiredLedger(env.ctx, repo);
     const paidReviewers = drafts.filter((d) => d.subject === "FND-810001" && d.event === "review-matched").map((d) => d.person);
-    expect(paidReviewers).toEqual([8105]);
+    expect(paidReviewers.sort()).toEqual([8105, 8106, 8107]);
   });
 
   it("excludes auto-accepted 0-review null-results from ACCEPTED_EVENTS so 1 null-result PR cannot promote T1 -> T2", async () => {
@@ -108,6 +111,20 @@ describe("points-10 API hardening: settlement history, T2 null-result exclusion,
     await env.signIn(8201, "nullfarmer");
     postLedger(env.ctx, { person: 8201, centipoints: 60, event: "null-result-accepted", subject: "GRV-820001" }, "test", "r-null-1");
     expect(personRow(env.ctx, 8201)?.tier).toBe("T1");
+  });
+
+  it("counts web-digest-accepted and web-topic-accepted toward accepted_outputs and accepted_distinct_days (#38106)", async () => {
+    expect(ACCEPTED_EVENTS.has("web-digest-accepted")).toBe(true);
+    expect(ACCEPTED_EVENTS.has("web-topic-accepted")).toBe(true);
+    const env = makeEnv();
+    await env.signIn(8202, "websynth");
+    env.clock.t = Date.parse("2026-12-10T10:00:00.000Z");
+    postLedger(env.ctx, { person: 8202, centipoints: 200, event: "web-digest-accepted", subject: "DIG-820001" }, "test", "r-dig-1");
+    env.clock.t = Date.parse("2026-12-11T10:00:00.000Z");
+    postLedger(env.ctx, { person: 8202, centipoints: 600, event: "web-topic-accepted", subject: "TOP-820001" }, "test", "r-top-1");
+    const inputs = JSON.parse(personRow(env.ctx, 8202)?.tier_inputs ?? "{}") as Record<string, unknown>;
+    expect(inputs.accepted_outputs).toBe(2);
+    expect(inputs.accepted_distinct_days).toBe(2);
   });
 
   it("honors governance/throughput.yaml grant expiry on isSchnitzel(person, ctx) and requireSchnitzel", async () => {

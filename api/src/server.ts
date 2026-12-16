@@ -1,4 +1,6 @@
 // Production entry point: `bun api/src/server.ts`. Configuration via environment (see api/README.md).
+import { mkdirSync } from "node:fs";
+import { LeanRecordCache } from "@shrincs/checker";
 import { Clock, ConfigProvider, Console, Deferred, Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import { loadApiConfig } from "./api-config.ts";
@@ -24,6 +26,9 @@ export function healthz(db: Db): Response {
   }
   return new Response(`${JSON.stringify({ ok })}\n`, { status: ok ? 200 : 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
 }
+
+/** A probe over its per-address rate: answered without touching SQLite. */
+const HEALTHZ_LIMITED = () => new Response('{"error":"rate-limited"}\n', { status: 429, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "5", "X-Content-Type-Options": "nosniff" } });
 
 /** Run the API until shutdown, releasing acquired resources even when startup fails. */
 export const serveApi = Effect.gen(function* () {
@@ -73,12 +78,33 @@ export const serveApi = Effect.gen(function* () {
     `${config.siteOrigin}/auth/github/callback`, readCredential,
   );
   // Startup import settles findings. It must see the same review gate as later content syncs.
+  // Wire worker hook and content-sync handles up front so `ctx` is never mutated after `createApp`.
+  let reviewHooks: { onResult: () => void; scheduleResettle: (id: string) => void } | undefined;
+  let contentSync: ReturnType<typeof runtime.createContentSync> | undefined;
   const autoReview = settings.autoReview
-    ? { ...settings.autoReview, invoke: yield* Effect.tryPromise(() => runtime.asyncLambdaInvoker()) }
+    ? {
+      ...settings.autoReview,
+      invoke: yield* Effect.tryPromise(() => runtime.asyncLambdaInvoker()),
+      onResult: () => { reviewHooks?.onResult(); },
+      scheduleResettle: (id: string) => { reviewHooks?.scheduleResettle(id); },
+    }
     : undefined;
-  const { app, sweep, ctx } = yield* Effect.acquireRelease(
+  const pullReader = readCredential ? new GitHubPullReader(config.contentRepo, readCredential) : undefined;
+  // Startup and every content sync share parsed records; bodies live in a file on the state disk, not in the heap.
+  const recordCache = sync
+    ? yield* Effect.try(() => {
+      mkdirSync(sync.stateDir, { recursive: true });
+      return new LeanRecordCache(sync.stateDir);
+    }).pipe(Effect.catch(() => Effect.sync(() => {
+      logShutdownMessage('ALERT content-sync-failed {"msg":"content-sync.record_cache_unavailable"}');
+      return undefined;
+    })))
+    : undefined;
+  const { app, sweep, ctx, healthzAllowed } = yield* Effect.acquireRelease(
     Effect.sync(() => runtime.createApp({
-      db, clock: systemClock, github, autoReview, repoRoot, config,
+      db, clock: systemClock, github, autoReview, pullReader, repoRoot, config, recordCache,
+      // READ_WORKERS=0 runs snapshot builds and MCP searches on the main thread again.
+      ...(sync && recordCache && process.env.READ_WORKERS !== "0" ? { readWorkers: { spoolDir: sync.stateDir } } : {}),
       secrets: {
         internalHmacKey: Redacted.value(settings.internalHmacKey),
         addressHashKey: Redacted.value(settings.addressHashKey),
@@ -89,6 +115,7 @@ export const serveApi = Effect.gen(function* () {
         : undefined,
       issueFilerAbsence: settings.broker.issueFilerAbsence,
       bootSha: sync?.boot.sha ?? null,
+      contentSync: sync ? { trigger: (sha) => contentSync ? contentSync.trigger(sha) : { scheduled: true, sha: sha ?? null } } : undefined,
     })),
     ({ app }) => retained ? Effect.void : Effect.tryPromise(() => app.dispose()).pipe(
       Effect.timeout("1 second"),
@@ -102,23 +129,35 @@ export const serveApi = Effect.gen(function* () {
   yield* Effect.tryPromise(app.ready);
   // A signal during startup must unwind acquired resources without binding or polling.
   if (yield* Deferred.isDone(signal)) return yield* logShutdown;
-  const contentSync = sync ? runtime.createContentSync(ctx, {
+  contentSync = sync ? runtime.createContentSync(ctx, {
     clock: yield* Clock.Clock,
     stateDir: sync.stateDir,
     fetcher: runtime.createContentFetcher(config.contentRepo, readCredential),
     minGapMs: sync.minGapMs,
   }, sync.boot) : undefined;
-  if (contentSync) ctx.contentSync = contentSync;
-  const pullReader = readCredential ? new GitHubPullReader(config.contentRepo, readCredential) : undefined;
   const pullsChecked: CheckedAt = new Map();
+  // The worker's first sweep tick comes one interval after start, but next/claim/heartbeat sweep on demand.
+  // Extend the leases for the downtime before listening so no request expires them without the grace (#28884).
+  // This stamps worker_sweep_at and assumes listen follows: in a fast crash loop after this point (bind or worker
+  // start failure) later attempts see a gap under 3 minutes, so only the first one's 15-minute recovery window
+  // applies. Fail-open on purpose: a failure alerts and the server still listens; the first 30 s tick retries it,
+  // and requests in between sweep without the grace. A failing grace transaction usually means SQLite is broken.
+  yield* Effect.try(() => applyWorkerOutageGrace(ctx)).pipe(
+    Effect.catch(() => Effect.sync(() => logShutdownMessage('ALERT api-worker-failed {"stage":"outage-grace","error":"failure"}'))),
+  );
   let boundPort = port;
   yield* runtime.startApiWorkers({
-    fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD") ? healthz(db) : app.fetch(r),
+    fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD")
+      ? (healthzAllowed?.(r.headers) === false ? HEALTHZ_LIMITED() : healthz(db))
+      : app.fetch(r),
+    // Deliberate: SIGTERM cancels pre-write I/O (body reads, GitHub calls) at once instead of at the 8 s drain deadline.
+    // Writes run uninterruptibly through their last SQLite write and clients retry with idempotency keys, so an early
+    // 503 is safe and keeps deploys well under the shutdown budget (server-runtime / server-lifecycle tests pin this).
     onShutdown: app.abortRequests,
     retainResources,
     // Keep idleTimeout above two sequential GitHub calls (2 × GITHUB_TIMEOUT_MS) so Bun doesn't drop sockets before 503.
     listen: (fetch, hooks) => {
-      if (ctx.autoReview) Object.assign(ctx.autoReview, hooks);
+      reviewHooks = hooks;
       const server = runtime.serve({
         port, hostname, maxRequestBodySize: 512 * 1024, idleTimeout: 30,
         fetch,

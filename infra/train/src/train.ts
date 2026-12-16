@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -54,6 +55,10 @@ export interface TrainConfig {
   readonly scanPageDelayMs?: number;
   /** File that keeps the parked PRs across restarts (a restart otherwise re-discovers every refused PR). */
   readonly parkFile?: string;
+  /** When true in live mode, auto-close PRs dropped for actionable merge/check failures with structured feedback. */
+  readonly closeDropped?: boolean;
+  /** When set, accept green-gated record PRs that never received a GitHub Actions run after this grace period (ms). */
+  readonly allowMissingActionsAfterMs?: number;
 }
 
 export class TrainConfigError extends Schema.TaggedError<TrainConfigError>()(
@@ -164,6 +169,8 @@ export interface Interface {
   readonly refresh: (numbers: readonly number[]) => Effect.Effect<ReadonlyMap<number, GqlPull>, GitHubError>;
   readonly park: (n: number, why: string, transient?: boolean) => Effect.Effect<void>;
   readonly numberForHead: (sha: string) => Effect.Effect<Option.Option<number>>;
+  /** When the last scan that read every page it needed started (epoch ms), or 0 before one has. */
+  readonly lastScanAt: () => Effect.Effect<number>;
   readonly skipCounts: () => Effect.Effect<Record<string, number>>;
   readonly verdicts: () => Effect.Effect<ReadonlyArray<readonly [number, Verdict]>>;
   readonly eligibleCount: () => Effect.Effect<number>;
@@ -200,12 +207,28 @@ interface TrainInternalState {
   scanCheckpoint: string;
   lastFullScan: number;
   lastWaitingRefresh: number;
+  lastScanAt: number;
   readonly parked: Map<number, ParkedEntry>;
+  /** PRs the checks refused, with the head and gate they had: offered again after every PR not tried yet. */
+  readonly refused: Map<number, string>;
   readonly pushed: Map<number, { readonly head: string; readonly at: number }>;
   readonly heads: Map<string, number>;
   readonly batchedAt: number[];
   readonly confirmedGates: Set<string>;
 }
+
+/** A dropped PR the train closes with feedback; each step is marked done only once GitHub accepted it. */
+interface PendingClose {
+  readonly entry: DroppedEntry;
+  /** The head it was dropped on; a different head later means the author pushed a fix and the close is not sent. */
+  readonly head: string | undefined;
+  commented: boolean;
+  closed: boolean;
+  attempts: number;
+}
+
+/** Cycles in which a dropped PR's comment and close are tried before the train gives up (logged with `final: true`). */
+const CLOSE_ATTEMPTS = 10;
 
 function loadParkedMap(parkFile: string | undefined): Map<number, ParkedEntry> {
   const parked = new Map<number, ParkedEntry>();
@@ -259,16 +282,28 @@ export const layer = Layer.effect(
       scanCheckpoint: "",
       lastFullScan: 0,
       lastWaitingRefresh: 0,
+      lastScanAt: 0,
       parked: loadParkedMap(cfg.parkFile),
+      refused: new Map(),
       pushed: new Map(),
       heads: new Map(),
       batchedAt: [],
       confirmedGates: new Set(),
     });
 
-    const applyPull = (st: TrainInternalState, p: GqlPull): void => {
-      const v = evaluate(p, cfg.base);
+    /**
+     * Drops whose feedback comment or close has not gone through yet. A dropped PR is parked (for good when it
+     * conflicted or failed the gate), so it is never batched again on the same head: without this a failed close
+     * left it open with nobody told. Each cycle sends whatever step is still missing; the comment at most once.
+     */
+    const pendingCloses = new Map<number, PendingClose>();
+
+    const applyPull = (st: TrainInternalState, p: GqlPull, nowMs: number): void => {
+      const v = evaluate(p, cfg.base, { allowMissingActionsAfterMs: cfg.allowMissingActionsAfterMs, nowMs });
       if (p.headRefOid) st.heads.set(p.headRefOid, p.number);
+      // A new head on a PR still waiting to be closed: the author pushed a fix, so the close is not sent.
+      const pending = pendingCloses.get(p.number);
+      if (pending?.head !== undefined && p.headRefOid && p.headRefOid !== pending.head) pendingCloses.delete(p.number);
       if (v.ok) {
         st.eligible.set(p.number, v);
         st.skips.delete(p.number);
@@ -278,6 +313,7 @@ export const layer = Layer.effect(
           st.skips.delete(p.number);
           st.parked.delete(p.number);
           st.pushed.delete(p.number);
+          pendingCloses.delete(p.number);
         } else {
           st.skips.set(p.number, v);
         }
@@ -295,6 +331,7 @@ export const layer = Layer.effect(
       const nowMs = yield* Clock.currentTimeMillis;
       const st = yield* Ref.get(stRef);
       st.parked.set(n, { key: keyOf(st, n), until: nowMs + retryMs, why });
+      if (why === "checks-failed") st.refused.set(n, keyOf(st, n));
       if (retryMs === Infinity) saveParkedMap(cfg.parkFile, st.parked);
     });
 
@@ -325,6 +362,7 @@ export const layer = Layer.effect(
       let newest = "";
       let seen = 0;
       type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: GqlPull[] } } };
+      const scanNowMs = yield* Clock.currentTimeMillis;
       for (;;) {
         const data: OpenPrsPage = yield* gh.graphql<OpenPrsPage>(
           OPEN_PRS_QUERY,
@@ -338,7 +376,7 @@ export const layer = Layer.effect(
             stop = true;
             break;
           }
-          applyPull(st, p);
+          applyPull(st, p, scanNowMs);
           seen++;
         }
         if (stop || !page.pageInfo.hasNextPage) break;
@@ -348,11 +386,13 @@ export const layer = Layer.effect(
         if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
       }
       if (newest) st.scanCheckpoint = newest;
+      st.lastScanAt = scanNowMs;
       return seen;
     });
 
     const refresh = Effect.fn("Train.refresh")(function* (numbers: readonly number[]) {
       const st = yield* Ref.get(stRef);
+      const refreshNowMs = yield* Clock.currentTimeMillis;
       const out = new Map<number, GqlPull>();
       for (let i = 0; i < numbers.length; i += 50) {
         const chunk = numbers.slice(i, i + 50);
@@ -363,7 +403,7 @@ export const layer = Layer.effect(
         for (const n of chunk) {
           const p = data.repository[`p${n}`];
           if (!p) continue;
-          applyPull(st, p);
+          applyPull(st, p, refreshNowMs);
           out.set(n, p);
         }
       }
@@ -396,9 +436,11 @@ export const layer = Layer.effect(
         while (st.batchedAt.length && st.batchedAt[0]! < hourAgo) st.batchedAt.shift();
         allowance = Math.max(0, Math.min(cfg.maxBatch, cfg.maxPerHour - st.batchedAt.length));
       }
+      // Without this, the hourly retries (older gates) go first: on 2026-12-15 they took 281 of a batch's 300 places.
+      const retry = (n: number) => (st.refused.get(n) === keyOf(st, n) ? 1 : 0);
       return [...st.eligible.values()]
         .filter((v) => !st.pushed.has(v.number) && !isParked(st, v.number, nowMs))
-        .sort((a, b) => a.gateAt.localeCompare(b.gateAt) || a.number - b.number)
+        .sort((a, b) => retry(a.number) - retry(b.number) || a.gateAt.localeCompare(b.gateAt) || a.number - b.number)
         .slice(0, allowance)
         .map((v) => ({ number: v.number, headOid: v.headOid, title: v.title }));
     };
@@ -466,13 +508,121 @@ export const layer = Layer.effect(
       if (late.length) report.unconfirmed = late;
     });
 
+    const formatTrainCloseComment = (n: number, reason: string, detail?: string): string => {
+      const safeDetail = (detail ?? "").replace(/@/g, "").replace(/[\r\n]+/g, " ").trim().slice(0, 360);
+      const header = "### Automated merge-train feedback";
+      if (reason === "conflict") {
+        return [
+          header,
+          "",
+          `Pull request #${n} conflicted with \`${cfg.base}\` during merge-train integration and was automatically closed so it does not hold up your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
+          "",
+          "**How to resubmit:**",
+          `1. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and push to your branch (either \`git push --force-with-lease\` on a fork or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers).`,
+          `2. Open a new pull request from the updated branch and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`). (GitHub does not allow non-collaborators to reopen bot-closed pull requests.)`,
+        ].join("\n");
+      }
+      if (reason === "gate-failed") {
+        return [
+          header,
+          "",
+          `Pull request #${n} failed merge-time \`shrincs-gate\` verification${safeDetail ? ` (\`${safeDetail}\`)` : ""} and was automatically closed.`,
+          "",
+          `**How to resubmit:** Check your lease and standing (\`GET /api/v1/me\`), address the reason above, and open a new pull request under an active lease (linking it with \`POST /api/v1/leases/<id>/submissions\`).`,
+        ].join("\n");
+      }
+      return [
+        header,
+        "",
+        `Pull request #${n} failed merge-train validation against current \`${cfg.base}\` and was automatically closed so it does not block your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
+        ...(safeDetail ? ["", `**Validation detail:** \`${safeDetail}\``] : []),
+        "",
+        "**How to resubmit:**",
+        `1. Pull the latest \`origin/${cfg.base}\` and run \`bun run validate\` locally to reproduce and fix the issue (e.g., citing prior records or fixing schema/link errors).`,
+        `2. Push your fix to your branch (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork), open a new pull request, and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`).`,
+      ].join("\n");
+    };
+
+    const AUTO_CLOSE_DROP_REASONS = new Set(["checks-failed", "conflict", "gate-failed"]);
+    const closedInProcess = new Set<number>();
+
+    const closeStepFailed = (n: number, p: PendingClose, step: "comment" | "close") => (e: GitHubError) =>
+      Effect.logWarning("train.close-dropped-failed").pipe(
+        Effect.annotateLogs({
+          pr: n,
+          step,
+          error: e._tag,
+          ...(e._tag === "TrainGitHub.HttpError" ? { status: e.status } : {}),
+          attempt: p.attempts,
+          final: p.attempts >= CLOSE_ATTEMPTS,
+        }),
+        Effect.as(false),
+      );
+
+    /** Posts the feedback comment (unless already posted) and closes the PR; whatever fails waits for the next cycle. */
+    const sendClose = Effect.fn("Train.sendClose")(function* (n: number, p: PendingClose) {
+      p.attempts++;
+      if (!p.commented) {
+        // Not retried within the call (a POST is not idempotent, see `RestOptions.idempotent`): the next cycle tries again.
+        p.commented = yield* gh
+          .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${n}/reviews`, {
+            method: "POST",
+            body: { event: "COMMENT", body: formatTrainCloseComment(n, p.entry.reason, p.entry.detail) },
+          })
+          .pipe(Effect.as(true), Effect.catch(closeStepFailed(n, p, "comment")));
+      }
+      if (!p.closed) {
+        p.closed = yield* gh
+          .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${n}`, {
+            method: "PATCH",
+            body: { state: "closed" },
+            idempotent: true,
+          })
+          .pipe(Effect.as(true), Effect.catch(closeStepFailed(n, p, "close")));
+      }
+      if (p.closed) closedInProcess.add(n);
+      if ((p.commented && p.closed) || p.attempts >= CLOSE_ATTEMPTS) pendingCloses.delete(n);
+    });
+
+    const notifyAndCloseDropped = Effect.fn("Train.notifyAndCloseDropped")(function* (d: DroppedEntry) {
+      if (cfg.mode !== "live" || !cfg.closeDropped) return;
+      if (!AUTO_CLOSE_DROP_REASONS.has(d.reason) || closedInProcess.has(d.number) || pendingCloses.has(d.number)) return;
+      const st = yield* Ref.get(stRef);
+      const p: PendingClose = { entry: d, head: st.eligible.get(d.number)?.headOid, commented: false, closed: false, attempts: 0 };
+      pendingCloses.set(d.number, p);
+      yield* sendClose(d.number, p);
+    });
+
+    /**
+     * Each cycle: send the comments and closes that failed before. A PR that has moved on since (closed, or a new head
+     * pushed) has already left `pendingCloses` in `applyPull`.
+     */
+    const retryPendingCloses = Effect.fn("Train.retryPendingCloses")(function* () {
+      // Deleting the current entry while iterating a Map is safe.
+      for (const [n, p] of pendingCloses) yield* sendClose(n, p);
+    });
+
     const fetchMirror = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
-      const refspecs = [
-        `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
-        ...prs.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
-      ];
       const gitEnv = yield* gh.gitEnv();
-      yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv });
+      // GitHub can list a PR as open and green and still not serve its ref, and git then fails the whole fetch: on
+      // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
+      // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
+      let wanted = prs;
+      for (;;) {
+        const refspecs = [
+          `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
+          ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
+        ];
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv }).pipe(
+          Effect.as(undefined),
+          Effect.catchTag("TrainGit.CommandError", (e) => {
+            const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
+            return wanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
+          }),
+        );
+        if (missing === undefined) break;
+        wanted = wanted.filter((n) => n !== missing);
+      }
       return yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(
         Effect.provideService(TrainGit.Service, git),
       );
@@ -523,7 +673,22 @@ export const layer = Layer.effect(
         }
         const entries = batch.entries.map((e) => e.number);
         if (named.size > 0) {
-          for (const [n, why] of named) report.dropped.push({ number: n, reason: "checks-failed", detail: why });
+          // A rule that compares records (a duplicate follow-up, a reused ID) names the later record, whichever PR
+          // caused the clash. So a PR named in a batch of several is checked again alone: only one that fails on
+          // its own is dropped as `checks-failed`, which closes it. One that passes alone waits for the next cycle.
+          for (const [n, why] of named) {
+            const cand = pool.find((c) => c.number === n);
+            if (entries.length > 1 && cand) {
+              t = yield* Clock.currentTimeMillis;
+              const alone = yield* buildBatch(base, [cand], { ...cfg.identity, when }).pipe(
+                Effect.provideService(TrainGit.Service, git),
+              );
+              const passesAlone = alone.entries.length === 1 && (yield* checks.run(alone)).ok;
+              ms.checks += (yield* Clock.currentTimeMillis) - t;
+              if (passesAlone) continue;
+            }
+            report.dropped.push({ number: n, reason: "checks-failed", detail: why });
+          }
           pool = pool.filter((c) => entries.includes(c.number) && !named.has(c.number));
         } else if (entries.length === 1) {
           report.dropped.push({ number: entries[0]!, reason: "checks-failed", detail: report.failures.at(-1)! });
@@ -541,7 +706,7 @@ export const layer = Layer.effect(
       const t0 = yield* Clock.currentTimeMillis;
       const stats0 = yield* gh.stats();
       const ms = { fetch: 0, build: 0, checks: 0, verify: 0, verdict: 0, push: 0, total: 0 };
-      const report: CycleReport = { at: new Date(t0).toISOString(), candidates: 0, ms, graphqlPoints: 0 };
+      const report: CycleReport = { at: DateTime.formatIso(DateTime.makeUnsafe(t0)), candidates: 0, ms, graphqlPoints: 0 };
 
       const finish = Effect.fnUntraced(function* () {
         const nowEnd = yield* Clock.currentTimeMillis;
@@ -561,6 +726,8 @@ export const layer = Layer.effect(
 
       yield* confirmPushed(report);
       yield* catchUp();
+      // After the scan, so a PR closed or pushed to since its drop is no longer closed.
+      yield* retryPendingCloses();
       const nowPick = yield* Clock.currentTimeMillis;
       const cands = pick(st, nowPick);
       report.candidates = cands.length;
@@ -588,6 +755,7 @@ export const layer = Layer.effect(
       for (const d of b.dropped) {
         yield* park(d.number, d.reason, d.reason === "head-missing" || d.reason === "head-moved");
         yield* stateSink.prState(d.number, "dropped", { reason: d.reason, ...(d.detail ? { detail: d.detail } : {}) });
+        yield* notifyAndCloseDropped(d);
       }
       if (Option.isNone(builtOpt)) return yield* finish();
       let batch = builtOpt.value;
@@ -621,6 +789,7 @@ export const layer = Layer.effect(
           if (!st.parked.has(d.number)) {
             yield* park(d.number, d.reason, d.reason === "head-missing" || d.reason === "head-moved");
             yield* stateSink.prState(d.number, "dropped", { reason: d.reason, ...(d.detail ? { detail: d.detail } : {}) });
+            yield* notifyAndCloseDropped(d);
           }
         }
         if (Option.isNone(rebuiltOpt)) return yield* finish();
@@ -645,8 +814,10 @@ export const layer = Layer.effect(
           for (const n of failed) {
             yield* park(n, "gate-failed");
             const reasons = [...(v.get(n)?.reasons ?? [])];
-            b.dropped.push({ number: n, reason: "gate-failed", detail: `merge-group gate: ${reasons.join(",")}` });
+            const droppedEntry: DroppedEntry = { number: n, reason: "gate-failed", detail: `merge-group gate: ${reasons.join(",")}` };
+            b.dropped.push(droppedEntry);
             yield* stateSink.prState(n, "dropped", { reason: "gate", reasons });
+            yield* notifyAndCloseDropped(droppedEntry);
           }
           for (const n of unavailable) yield* park(n, "verdict-unavailable", true);
           // The verdict is per PR, so the PRs that passed keep theirs. Rebuild the batch from them alone and run the
@@ -690,11 +861,13 @@ export const layer = Layer.effect(
           return yield* new TrainInvariantError({ message: "batch tip does not descend from base" });
         }
         const gitEnv = yield* gh.gitEnv();
-        yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
-        // Record in-memory pushed/batched state uninterruptibly right after push so a DynamoDB failure or shutdown
-        // cannot cause the next cycle to re-pick already-pushed PRs before GitHub closes them.
+        // The push and the in-memory pushed/batched record form one uninterruptible step: losing the writer lock (the
+        // host races the cycle against its lease heartbeat) or a shutdown stops the cycle before the push, never
+        // halfway through it, and a DynamoDB failure or shutdown after it cannot make the next cycle re-pick
+        // already-pushed PRs before GitHub closes them.
         const at = yield* Effect.uninterruptible(
           Effect.gen(function* () {
+            yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
             const nowMs = yield* Clock.currentTimeMillis;
             for (const e of batch.entries) {
               st.pushed.set(e.number, { head: e.headOid, at: nowMs });
@@ -725,6 +898,10 @@ export const layer = Layer.effect(
       return Option.fromNullishOr(st.heads.get(sha));
     });
 
+    const lastScanAt = Effect.fnUntraced(function* () {
+      return (yield* Ref.get(stRef)).lastScanAt;
+    });
+
     const skipCounts = Effect.fnUntraced(function* () {
       const st = yield* Ref.get(stRef);
       const c: Record<string, number> = {};
@@ -749,6 +926,7 @@ export const layer = Layer.effect(
       refresh,
       park,
       numberForHead,
+      lastScanAt,
       skipCounts,
       verdicts,
       eligibleCount,

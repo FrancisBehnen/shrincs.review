@@ -1,7 +1,7 @@
 // Lambda entrypoint for `sweeper` (Node 22, ESM; daily, re-invoked hourly until the day's sweep is done).
 // GitHub calls use BROKER_FUNCTION_NAME (a broker with pull_requests/issues/discussions write, checks/contents
 // read; ADR 5036). Records at main come from the tarball, unpacked to /tmp with the lib's bounded extractor.
-import { mkdirSync, rmSync } from "node:fs";
+import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -132,7 +132,9 @@ export function githubPort(gh: GitHubClient, repo: string): SweeperGithubPort {
       try: () => gh.request<{ check_runs: SweepCheckRun[] }>(
         "GET",
         `/repos/${repo}/commits/${ref}/check-runs`,
-        { query: { check_name: q.check_name, filter: "latest", per_page: 100 } },
+        // `all`, not `latest`: hygiene posts a new gate run on every re-evaluation (labels, edits, reviews), and the
+        // stale age counts from the first run on this head. The sweeper pages and bounds the listing itself.
+        { query: { check_name: q.check_name, filter: "all", per_page: q.per_page, page: q.page } },
       ),
       catch: (error) => error,
     }).pipe(Effect.map((res) => res.data.check_runs ?? []))),
@@ -184,6 +186,14 @@ export interface SweeperPorts {
   now?: () => Date;
   logger?: Logger;
   scratchDir?: string;
+  /** Creates and removes the scratch tree; defaults to node:fs. */
+  fs?: ScratchFs;
+}
+
+/** The node:fs calls the archive loader makes on its scratch directory. */
+export interface ScratchFs {
+  mkdirSync(path: string, options: { recursive: true }): unknown;
+  rmSync(path: string, options: { recursive: true; force: true }): void;
 }
 
 export interface LambdaContext {
@@ -196,7 +206,7 @@ export interface LambdaContext {
  * stream cancellation on failure or interruption; a cleanup error takes precedence as in JS `finally`.
  */
 export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
-  function* (gh: GitHubClient, sha: string, scratchDir?: string) {
+  function* (gh: GitHubClient, sha: string, scratchDir?: string, fs: ScratchFs = nodeFs) {
     const dir = join(scratchDir ?? tmpdir(), `sweeper-${sha}-${randomUUID()}`);
     let cleanupFailure: { readonly error: unknown } | undefined;
     const readExit = yield* Effect.scoped(
@@ -204,14 +214,14 @@ export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
         const acquiredDir = yield* Effect.acquireRelease(
           Effect.try({
             try: () => {
-              mkdirSync(dir, { recursive: true });
+              fs.mkdirSync(dir, { recursive: true });
               return dir;
             },
             catch: (error) => error,
           }),
           (path) => Effect.sync(() => {
             try {
-              rmSync(path, { recursive: true, force: true });
+              fs.rmSync(path, { recursive: true, force: true });
             } catch (error) {
               cleanupFailure = { error };
             }
@@ -268,7 +278,7 @@ export function makeSweeperHandlerEffect(env: Record<string, string | undefined>
           try: () => gh.getBranchSha(branch),
           catch: (error) => error,
         }));
-    return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir);
+    return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir, ports.fs);
   });
 
   return Effect.fn("sweeper.invoke")(function* (

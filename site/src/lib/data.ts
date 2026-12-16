@@ -18,7 +18,14 @@ import {
   VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, classifySplitBucket, computePersonVelocity, computeWorkSplit, resolveRootEntry,
   type WorkSplit,
 } from "./leaderboard-telemetry.ts";
-export { VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type WorkSplit };
+import {
+  deriveProofStatus,
+  type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
+} from "./proof-status.ts";
+export {
+  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type WorkSplit,
+  deriveProofStatus, type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
+};
 
 // ---------------------------------------------------------------- raw inputs
 
@@ -34,7 +41,10 @@ export const snapshot: ApiSnapshot = loadSnapshot();
 /** True when the build ran without a real API snapshot (pages say so instead of showing zeros as facts). */
 export const snapshotMissing = !API_SNAPSHOT;
 export const snapshotTime = snapshot.generated_at;
-export const repo: RepoContent = loadRepo(CONTENT_ROOT);
+export const repo: RepoContent =
+  process.env.SHRINCS_PRELOADED_REPO_JSON && existsSync(process.env.SHRINCS_PRELOADED_REPO_JSON)
+    ? (JSON.parse(readFileSync(process.env.SHRINCS_PRELOADED_REPO_JSON, "utf8")) as RepoContent)
+    : loadRepo(CONTENT_ROOT);
 export const policy: Policy = loadPolicy(REPO_ROOT);
 const NOW = new Date(snapshotMissing ? Date.now() : Date.parse(snapshot.generated_at) || Date.now());
 export const buildNow = NOW;
@@ -247,6 +257,18 @@ export const graveyard: DerivedGraveyardEntry[] = (() => {
     return [];
   }
 })();
+const graveyardBySubject = new Map<string, DerivedGraveyardEntry[]>();
+for (const g of graveyard) {
+  let list = graveyardBySubject.get(g.subject);
+  if (!list) {
+    list = [];
+    graveyardBySubject.set(g.subject, list);
+  }
+  list.push(g);
+}
+export function graveyardOf(subject: string): DerivedGraveyardEntry[] {
+  return graveyardBySubject.get(subject) ?? [];
+}
 
 // ---------------------------------------------------------------- findings (repo + intake)
 
@@ -284,6 +306,21 @@ export const findings: FindingRow[] = [
     authors: [i.author], created: i.received_at, source: "intake", support: 0, intake: i,
   })),
 ].sort((a, b) => b.id.localeCompare(a.id));
+export const findingRowById = new Map<string, FindingRow>(findings.map((f) => [f.id, f]));
+const findingsByAuthor = new Map<number, FindingRow[]>();
+for (const f of findings) {
+  for (const a of new Set(f.authors)) {
+    let list = findingsByAuthor.get(a);
+    if (!list) {
+      list = [];
+      findingsByAuthor.set(a, list);
+    }
+    list.push(f);
+  }
+}
+export function findingsByPerson(id: number): FindingRow[] {
+  return findingsByAuthor.get(id) ?? [];
+}
 
 export const NOINDEX_STATES: FindingState[] = ["intake", "intake-rejected", "withdrawn", "refuted"];
 export const IN_REVIEW_STATES: FindingState[] = ["in-review", "contested", "escalated-review", "maintainer-decision", "reopened"];
@@ -396,11 +433,24 @@ export const followUps: DerivedLead[] = (() => {
 /** Follow-ups not yet promoted or dropped through triage: the swarm's open questions. */
 export const openFollowUps: DerivedLead[] = followUps.filter((f) => f.state === "proposed");
 for (const f of followUps) touchAuthors(f.credited);
+const followUpIds = new Set<string>(followUps.map((f) => f.id));
+const followUpsBySource = new Map<string, DerivedLead[]>();
+for (const f of followUps) {
+  let list = followUpsBySource.get(f.source);
+  if (!list) {
+    list = [];
+    followUpsBySource.set(f.source, list);
+  }
+  list.push(f);
+}
+export function followUpsOf(source: string): DerivedLead[] {
+  return followUpsBySource.get(source) ?? [];
+}
 
 // ---------------------------------------------------------------- implementer entries (ADR 0025)
 
 /** Every implementer entry in the snapshot (absent in older snapshots). Bodies are untrusted envelopes: use envelopeText. */
-export const implementerEntries: SnapshotImplementerEntry[] = snapshot.implementer?.entries ?? [];
+const implementerEntries: SnapshotImplementerEntry[] = snapshot.implementer?.entries ?? [];
 for (const e of implementerEntries) noteLogin(e.author, e.author_login);
 for (const r of snapshot.implementer?.roster ?? []) {
   noteLogin(r.id, r.login);
@@ -438,8 +488,17 @@ export function fixStatus(entries: SnapshotImplementerEntry[]): FixStatus {
   return "reported";
 }
 
+const implementerBySubject = new Map<string, SnapshotImplementerEntry[]>();
+for (const e of implementerEntries) {
+  let list = implementerBySubject.get(e.subject);
+  if (!list) {
+    list = [];
+    implementerBySubject.set(e.subject, list);
+  }
+  list.push(e);
+}
 export function implementerEntriesFor(subject: string): SnapshotImplementerEntry[] {
-  return implementerEntries.filter((e) => e.subject === subject);
+  return implementerBySubject.get(subject) ?? [];
 }
 
 /** Implementer focus areas and questions: priority proposed leads (ADR 0025 item 8). Body is "title\n\nquestion". */
@@ -467,18 +526,30 @@ for (const x of askedQuestions) noteLogin(x.q.asker, x.q.asker_login);
 export const openAskedQuestions = askedQuestions.filter((x) => x.q.state === "open");
 /** The asked question behind a task ID: a finding written under that task answers it and names its asker (ADR 0041). */
 export const askedByTask = new Map(askedQuestions.filter((x) => x.q.task).map((x) => [x.q.task as string, x]));
+const findingsByTask = new Map<string, string[]>();
+for (const b of repo.findings) {
+  const t = b.finding.data.task;
+  if (!t) continue;
+  let list = findingsByTask.get(t);
+  if (!list) {
+    list = [];
+    findingsByTask.set(t, list);
+  }
+  list.push(b.finding.data.id);
+}
+for (const list of findingsByTask.values()) list.sort();
 /** IDs of the merged findings written under a question's task, oldest first. */
 export const findingsOfQuestion = (task: string | null): string[] =>
-  task ? repo.findings.filter((b) => b.finding.data.task === task).map((b) => b.finding.data.id).sort() : [];
+  task ? (findingsByTask.get(task) ?? []) : [];
 
 /** Canonical page for an ID, or null when it has none on this site. */
 export function hrefFor(id: string): string | null {
-  if (id.startsWith("LEAD-auto-")) return followUps.some((f) => f.id === id) ? `/leads/${id}/` : null;
-  if (/^FND-\d+$/.test(id)) return findings.some((f) => f.id === id) ? `/findings/${id}/` : null;
+  if (id.startsWith("LEAD-auto-")) return followUpIds.has(id) ? `/leads/${id}/` : null;
+  if (/^FND-\d+$/.test(id)) return findingRowById.has(id) ? `/findings/${id}/` : null;
   if (id.startsWith("LEAD-") && nodeIndex.has(id)) return `/leads/${id}/`;
   if (/^u\d+$/.test(id)) return personHref(Number(id.slice(1)));
   if (nodeIndex.has(id)) return `/node/${id}/`;
-  if (notices.some((n) => n.id === id)) return `/notices/${id}/`;
+  if (noticeIds.has(id)) return `/notices/${id}/`;
   return null;
 }
 
@@ -573,6 +644,22 @@ export function nodeStatus(id: string): NodeStatus | null {
   return status;
 }
 
+/**
+ * Proof display status for `PRF-*` nodes (REQ-908, issue #38151): separates statement-review quorum from formal
+ * prover verification so pages do not show an unqualified `Status: accepted` while prover verification is pending.
+ */
+export function proofStatus(id: string): ProofDisplayStatus | null {
+  const n = nodeIndex.get(id);
+  if (!n || n.type !== "proof") return null;
+  return deriveProofStatus({
+    id,
+    type: n.type,
+    nodeStatus: nodeStatus(id),
+    designation: designationFor(id),
+    decisions: decisionsBySubject.get(id) ?? [],
+  });
+}
+
 // ---------------------------------------------------------------- tasks / board
 
 export interface TaskRow {
@@ -602,6 +689,7 @@ function localTaskState(t: TaskFrontMatter): TaskState {
   if (t.baseline && t.baseline !== repo.baselineCurrent) return "stale-baseline";
   return "open";
 }
+const repoTaskIds = new Set<string>(repo.tasks.map((r) => r.data.id));
 export const tasks: TaskRow[] = repo.tasks
   .map((r): TaskRow => {
     const t = r.data;
@@ -617,7 +705,7 @@ export const tasks: TaskRow[] = repo.tasks
   .concat(
     // Tasks known only to the API (for example `proposed` ones in open PRs, or synthesised review slots).
     snapshot.tasks
-      .filter((t) => !repo.tasks.some((r) => r.data.id === t.id))
+      .filter((t) => !repoTaskIds.has(t.id))
       .map(liveTaskRow),
   )
   .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
@@ -743,7 +831,7 @@ const leaseTaskById = new Map(snapshot.leases.map((l) => [l.id, l.task]));
 const subjectMissionCache = new Map<string, MissionBoardKey | null>();
 
 export function missionBoardOfSubject(subject: string): MissionBoardKey | null {
-  if (!subject || subject.startsWith("BREADTH-") || subject.startsWith("ISSUE-") || subject.startsWith("MIS-")) return null;
+  if (!subject || subject.startsWith("BREADTH-") || subject.startsWith("ISSUE-") || subject.startsWith("GHSA-") || subject.startsWith("MIS-")) return null;
   if (subjectMissionCache.has(subject)) return subjectMissionCache.get(subject)!;
   const resolvedId = subject.startsWith("LSE-") ? (leaseTaskById.get(subject) ?? subject) : subject;
   const n = nodeIndex.get(resolvedId);
@@ -1161,6 +1249,26 @@ export const notices: Notice[] = (() => {
   }
   return out.sort((a, b) => b.date.localeCompare(a.date));
 })();
+const noticeIds = new Set<string>(notices.map((n) => n.id));
+
+const otherWorkByPerson = new Map<number, NodeEntry[]>();
+for (const n of nodeIndex.values()) {
+  if (/^(FND|REV)-/.test(n.id)) continue;
+  for (const a of new Set(n.authors)) {
+    let list = otherWorkByPerson.get(a);
+    if (!list) {
+      list = [];
+      otherWorkByPerson.set(a, list);
+    }
+    list.push(n);
+  }
+}
+export function otherWorkOf(id: number): NodeEntry[] {
+  return otherWorkByPerson.get(id) ?? [];
+}
+export function ledgerEntriesOf(id: number): (typeof snapshot.ledger)[number][] {
+  return ledgerByPerson.get(id) ?? [];
+}
 
 // ---------------------------------------------------------------- activity feed
 
