@@ -1,18 +1,20 @@
 // Task import from the repo (REQ-301) and synthesis of review slots / unsolicited-finding (REQ-301, REQ-591).
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
 import { enrollGraveyardMission, isMisalignmentTask, settleMisalignmentRepoDeliverables } from "./graveyard-mission.ts";
+import { isFocusLabTask, isFocusSymposiumTask, maybeSpawnFocusSynthesis } from "./implementers.ts";
 import {
   GUARDRAIL_REASON,
   guardrailPolicy,
   heldTaskIdsFromReleases,
   isGuardrailHeld,
+  withEffectiveGuardrailProbation,
   type GuardrailPolicy,
   type GuardrailReleaseHolderRow,
 } from "./guardrail.ts";
 import { linkedAccountNotCounted } from "./linked-accounts.ts";
 import { settleLedger } from "./settle.ts";
 import {
-  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, bypassWindowCampaignIds, campaignById, classifyReviews, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type CampaignConfig, type DeriveContext, type FindingFrontMatter, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
+  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, bypassWindowCampaignIds, campaignById, classifyReviews, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, recordContentSha256, type CampaignConfig, type DeriveContext, type FindingFrontMatter, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
 } from "@shrincs/checker";
 import { appendAudit, suppressed } from "./audit.ts";
 import { Effect, Schema } from "effect";
@@ -22,7 +24,7 @@ import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { PublicTaskSlots } from "./task-slots.ts";
 import type { Ctx } from "./context.ts";
 import { tx, type Db } from "./db.ts";
-import { TitleIndex } from "./dedup.ts";
+import { QuestionMatchIndex, questionScopeOf, type QuestionScope } from "./question-match.ts";
 import { isBadge, isConflicted, isImplementerId, personRow, refreshAllTiers } from "./people.ts";
 import { ApiError, MIN, addMs, formatId, iso, parseIdNumber, parseJson } from "./util.ts";
 import { isBacklogged, placeNewTask, taskWindow, windowed, withPlacement } from "./window.ts";
@@ -570,7 +572,7 @@ export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, ac
     }
     // The subject moves to a new baseline or new pins after its task was made (a baseline-update PR, issue 948): an
     // open task follows it, so a lease names what the reviewer must check now. A done task keeps what it was reviewed at.
-    const pins = spec.pins ? JSON.stringify(spec.pins) : existing.pins;
+    const pins = spec.pins ? JSON.stringify(uniquePinIds(spec.pins)) : existing.pins;
     if (existing.base_state === "open" && (existing.baseline !== spec.baseline || existing.pins !== pins)) {
       writeSql(ctx.db, (sql) => sql`UPDATE tasks SET baseline = ${spec.baseline}, pins = ${pins} WHERE id = ${existing.id}`);
       appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.rebaseline", object: existing.id, prior_state: "open", new_state: "open", request_id: requestId, reason: "subject baseline or pins changed", data: { baseline: spec.baseline, pins: parseJson<string[]>(pins, []), prior: { baseline: existing.baseline, pins: parseJson<string[]>(existing.pins, []) } } });
@@ -604,7 +606,7 @@ export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, ac
   // Active task window (ADR 0041): a generated question enters the backlog when the active set is full.
   const backlog = placeNewTask(ctx, { kind: spec.kind, synthetic: 1, subject: spec.subject, slots: spec.slots, unwindowed: spec.unwindowed });
   const targetsJson = JSON.stringify(spec.targets);
-  const pinsJson = JSON.stringify(spec.pins ?? []);
+  const pinsJson = JSON.stringify(uniquePinIds(spec.pins ?? []));
   const priority = spec.priority ?? 0;
   const deliverable = spec.deliverable ?? (spec.kind === "finding-review" ? "One review file: findings/<FND>/reviews/<REV>.md" : "One review file: reviews/<REV>.md");
   const authorsJson = JSON.stringify(spec.authors);
@@ -688,7 +690,7 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
       const d = f.data;
       seen.add(d.id);
       const pinRefs = d.pins ?? [];
-      const cited = pinRefs.map((p) => p.pin);
+      const cited = uniquePinIds(pinRefs.map((p) => p.pin));
       const missingPin = cited.some((p) => !pinIds.has(p));
       const baselineDiffers = d.baseline !== undefined && d.baseline !== repo.baselineCurrent;
       const compatibleCarry = !missingPin && baselineDiffers && pinRefs.length > 0 && pinRefs.every(isPinCompatibleWithCurrent);
@@ -773,6 +775,14 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
             appendAudit(ctx.db, { at: now, actor, op: "task.state", object: d.id, prior_state: prev.base_state, new_state: base, request_id: requestId, reason: "reimport" });
             res.changed++;
           }
+          // Record it in any state: a task changed while paused must not reopen with releases against the old text.
+          if (prev.baseline !== fields[5] || prev.pins !== fields[6] || prev.scope !== fields[2]) {
+            appendAudit(ctx.db, {
+              at: now, actor, op: "task.rebaseline", object: d.id, prior_state: prev.base_state, new_state: base,
+              request_id: requestId, reason: "task baseline, pins or scope changed",
+              data: { baseline: fields[5], pins: cited, prior: { baseline: prev.baseline, pins: parseJson<string[]>(prev.pins, []) } },
+            });
+          }
         }
       }
     }
@@ -797,6 +807,7 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
     if (opts.settle !== false) {
       settleMisalignmentRepoDeliverables(ctx, repo, requestId, actor);
       settleAnsweredTasks(ctx, requestId, actor);
+      recordImportedDigests(ctx, repo, requestId, actor);
     }
   }));
   if (ctx.autoReview) tx(ctx.db, () => enqueueFromImport(ctx, repo, requestId));
@@ -1052,9 +1063,14 @@ function synthesize(ctx: Ctx, repo: RepoContent, requestId: string, actor: strin
   return n;
 }
 
-/** The pin IDs a record cites in its `pins` front matter. */
+/** Deduplicated pin IDs in first-seen order, for task scope and lease packets. */
+export function uniquePinIds(pins: readonly string[]): string[] {
+  return [...new Set(pins)];
+}
+
+/** The pin IDs a record cites in its `pins` front matter, deduplicated. */
 function pinIdsOf(data: { pins?: unknown }): string[] {
-  return (Array.isArray(data.pins) ? data.pins : []).map((p) => (p as { pin?: unknown })?.pin).filter((p): p is string => typeof p === "string");
+  return uniquePinIds((Array.isArray(data.pins) ? data.pins : []).map((p) => (p as { pin?: unknown })?.pin).filter((p): p is string => typeof p === "string"));
 }
 
 /** Audit reason of a review task the import closed because its subject no longer needs reviews. */
@@ -1258,8 +1274,8 @@ function synthesizeFollowUps(ctx: Ctx, repo: RepoContent, requestId: string, act
     if (campaign?.fan_out.bypass_daily_asker_cap) {
       bypassDailyCapIds.add(d.id);
     }
-    const parentPins = parent ? parseJson<string[]>(parent.pins, []) : [];
-    const pins = parentPins.length > 0 ? parentPins : (o?.pins ?? []);
+    const parentPins = parent ? uniquePinIds(parseJson<string[]>(parent.pins, [])) : [];
+    const pins = parentPins.length > 0 ? parentPins : uniquePinIds(o?.pins ?? []);
     metaByLeadId.set(d.id, {
       campaign,
       parent,
@@ -1391,6 +1407,8 @@ function answerIndex(repo: RepoContent): AnswerIndex {
     if (Array.isArray(authors)) idx.authorsOf.set(id, authors.filter((x): x is number => typeof x === "number"));
   };
   for (const g of repo.graveyard) {
+    // Strong explicit provenance only: gate-bound task/subject/lease front matter. Contributor prose (summary, body,
+    // title, links) never binds a task here, and no record body is read so lazy/spooled records stay cold.
     // A record written under one task that names another task as its `subject` (a misalignment cross-check names
     // the older task its graveyard record was about) answers only its own task. The gate cannot tie that `subject`
     // to the branch, so counting it would let any holder of a generated task retire any open task.
@@ -1405,6 +1423,12 @@ function answerIndex(repo: RepoContent): AnswerIndex {
   }
   for (const b of repo.findings) if (!b.withdrawal) add(b.finding.data.id, b.finding.data.task, b.finding.data.lease, b.finding.data.authors);
   for (const c of repo.coverage) add(c.data.id, c.data.task, c.data.lease, c.data.authors);
+  for (const n of repo.nodes) {
+    if (n.data.type === "implementer-dossier") {
+      const d = n.data as unknown as Record<string, unknown>;
+      add(d.id, d.task, d.lease, d.authors);
+    }
+  }
   answerIndexes.set(repo, idx);
   return idx;
 }
@@ -1432,16 +1456,20 @@ export function answerRecordAuthors(ctx: Ctx, recordId: string): number[] {
   return ctx.repo ? (answerIndex(ctx.repo).authorsOf.get(recordId) ?? []) : [];
 }
 
-const repoTaskMetas = new WeakMap<RepoContent, Map<string, { kind: string; title: string }>>();
+const repoTaskMetas = new WeakMap<RepoContent, Map<string, { kind: string; title: string; scope: QuestionScope }>>();
 
-/** Repo task `(kind, title)` lookup cached once per `RepoContent` so answered repo tasks need no SQLite read. */
-function repoTaskMeta(repo: RepoContent): Map<string, { kind: string; title: string }> {
+/** Repo task metadata cached once per `RepoContent` so answered repo tasks need no SQLite read. */
+function repoTaskMeta(repo: RepoContent): Map<string, { kind: string; title: string; scope: QuestionScope }> {
   const cached = repoTaskMetas.get(repo);
   if (cached) return cached;
-  const m = new Map<string, { kind: string; title: string }>();
+  const m = new Map<string, { kind: string; title: string; scope: QuestionScope }>();
   for (const f of repo.tasks) {
     if (typeof f.data.id === "string" && typeof f.data.kind === "string" && typeof f.data.title === "string") {
-      m.set(f.data.id, { kind: f.data.kind, title: f.data.title });
+      m.set(f.data.id, {
+        kind: f.data.kind,
+        title: f.data.title,
+        scope: questionScopeOf({ baseline: f.data.baseline, targets: f.data.targets }),
+      });
     }
   }
   repoTaskMetas.set(repo, m);
@@ -1453,13 +1481,40 @@ interface AnsweredDupCache {
   strictSet: Set<string>;
   /** Task IDs already reflected in `byKind` (including non-matching / non-task IDs so they are never re-queried). */
   indexed: Set<string>;
-  /** Per-kind `TitleIndex` of answered `single_answer_kinds` tasks. */
-  byKind: Map<string, TitleIndex<"answered">>;
+  /** Per-kind exact question identity index of answered `single_answer_kinds` tasks. */
+  byKind: Map<string, QuestionMatchIndex<"answered">>;
 }
 const answeredDupCaches = new WeakMap<Db, AnsweredDupCache>();
 
 const isSourcingTask = (t: { synthetic: number; subject: string | null }): boolean =>
   t.synthetic === 1 && (!!t.subject?.endsWith("#sourcing") || !!t.subject?.endsWith("#misalignment"));
+
+const DIGEST_TASK_SUFFIX = "#digest";
+
+// Digest refreshes have the same title in every round. Replenishment compares the
+// exact membership and input root, including assignments that are still in review.
+const isDigestTask = (t: Pick<TaskRow, "kind" | "synthetic" | "subject">): boolean =>
+  t.synthetic === 1 && t.kind === "graph-curation" && !!t.subject?.startsWith("DIG-") && t.subject.endsWith(DIGEST_TASK_SUFFIX);
+
+/** Persisted digest inputs root of a synthetic digest task (from its title or scope), or null when absent. */
+export function digestTaskInputRoot(t: { title?: string; scope?: string } | string): string | null {
+  const text = typeof t === "string" ? t : `${t.title ?? ""}\n${t.scope ?? ""}`;
+  return /inputs_merkle_root\s*:?\s*"?([0-9a-f]{64})"?/.exec(text)?.[1] ?? null;
+}
+
+/**
+ * Generation-specific duplicate text of a synthetic `<DIG-id>#digest` task: its shard and persisted input root.
+ * Different shard input generations do not match each other under task-map duplicate screening, so a changed shard
+ * is not shown as duplicate work; the same generation still shares one identity.
+ */
+export function digestTaskDuplicateText(
+  t: { title: string; scope?: string; synthetic?: number; kind?: string; subject?: string | null },
+): string | null {
+  if (t.synthetic !== 1 || t.kind !== "graph-curation" || typeof t.subject !== "string" || !t.subject.endsWith(DIGEST_TASK_SUFFIX)) return null;
+  const root = digestTaskInputRoot(t);
+  if (!root) return t.title;
+  return `digest generation ${t.subject.slice(0, -DIGEST_TASK_SUFFIX.length)} ${root}`;
+}
 
 function answeredPolicyKey(ctx: Ctx, strictKinds: readonly string[]): string {
   const pol = followUpPolicy(ctx.policy);
@@ -1490,6 +1545,7 @@ export function taskDuplicateTexts(
   ctx: Ctx,
   t: Pick<TaskRow, "title" | "synthetic" | "subject" | "kind">,
 ): string[] {
+  if (isDigestTask(t)) return [];
   if (t.synthetic === 1 && t.kind === "lead-research" && typeof t.subject === "string") {
     if (LEAD_AUTO_ID.test(t.subject)) {
       return ctx.repo ? (followUpTextsBySubject(ctx.repo).get(t.subject) ?? []) : [];
@@ -1507,18 +1563,19 @@ export function taskDuplicateTexts(
 
 function addTextsToKindIndex(
   ctx: Ctx,
-  byKind: Map<string, TitleIndex<"answered">>,
+  byKind: Map<string, QuestionMatchIndex<"answered">>,
   kind: string,
   id: string,
   texts: readonly string[],
+  scope: QuestionScope,
 ): void {
   if (texts.length === 0) return;
   let idx = byKind.get(kind);
   if (!idx) {
-    idx = new TitleIndex<"answered">(ctx.policy);
+    idx = new QuestionMatchIndex<"answered">(ctx.policy);
     byKind.set(kind, idx);
   }
-  for (const text of texts) idx.add(id, text, "answered");
+  idx.add(id, texts, scope, "answered");
 }
 
 function warmAnsweredDuplicateCache(
@@ -1528,7 +1585,7 @@ function warmAnsweredDuplicateCache(
   answered: ReadonlySet<string>,
 ): void {
   const strictSet = new Set(strictKinds);
-  const byKind = new Map<string, TitleIndex<"answered">>();
+  const byKind = new Map<string, QuestionMatchIndex<"answered">>();
   const indexed = new Set<string>();
   const byId = new Map<string, TaskRow>();
   for (const t of tasks) byId.set(t.id, t);
@@ -1537,16 +1594,19 @@ function warmAnsweredDuplicateCache(
     indexed.add(id);
     const t = byId.get(id);
     if (t) {
-      if (strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, byKind, t.kind, t.id, taskDuplicateTexts(ctx, t));
+      if (strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, byKind, t.kind, t.id, taskDuplicateTexts(ctx, t), questionScopeOf(t));
       continue;
     }
     const meta = repoMeta?.get(id);
-    if (meta && strictSet.has(meta.kind)) addTextsToKindIndex(ctx, byKind, meta.kind, id, [meta.title]);
+    if (meta && strictSet.has(meta.kind)) addTextsToKindIndex(ctx, byKind, meta.kind, id, [meta.title], meta.scope);
   }
   answeredDupCaches.set(ctx.db, { policyKey: answeredPolicyKey(ctx, strictKinds), strictSet, indexed, byKind });
 }
 
-function noteAnsweredDuplicate(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject">): void {
+function noteAnsweredDuplicate(
+  ctx: Ctx,
+  t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject" | "baseline" | "targets">,
+): void {
   const cache = answeredDupCaches.get(ctx.db);
   if (!cache) return;
   const strictKinds = singleAnswerKinds(ctx);
@@ -1556,20 +1616,20 @@ function noteAnsweredDuplicate(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title
   }
   if (cache.indexed.has(t.id)) return;
   cache.indexed.add(t.id);
-  if (cache.strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, cache.byKind, t.kind, t.id, taskDuplicateTexts(ctx, t));
+  if (cache.strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, cache.byKind, t.kind, t.id, taskDuplicateTexts(ctx, t), questionScopeOf(t));
 }
 
 /**
- * Per-kind `TitleIndex` of answered `single_answer_kinds` tasks, cached per DB and updated incrementally.
- * Resolves repo tasks from `ctx.repo` and active tasks from memory first, so steady-state `nextTask` and `claimTask`
- * read zero answered rows from the `tasks` table (preserving ADR 0041 O(window) bounds).
+ * Per-kind exact question identity index of answered `single_answer_kinds` tasks, cached per DB and updated
+ * incrementally. Resolves repo tasks from `ctx.repo` and active tasks from memory first, so steady-state `nextTask`
+ * and `claimTask` read zero answered rows from the `tasks` table (preserving ADR 0041 O(window) bounds).
  */
 export function answeredDuplicateIndex(
   ctx: Ctx,
   strictKinds: readonly string[],
   answered: ReadonlySet<string>,
   activeTasks?: readonly TaskRow[],
-): Map<string, TitleIndex<"answered">> {
+): Map<string, QuestionMatchIndex<"answered">> {
   if (strictKinds.length === 0 || answered.size === 0) return new Map();
   const key = answeredPolicyKey(ctx, strictKinds);
   let cache = answeredDupCaches.get(ctx.db);
@@ -1600,13 +1660,13 @@ export function answeredDuplicateIndex(
       const act = activeById?.get(id);
       if (act) {
         cache.indexed.add(id);
-        if (cache.strictSet.has(act.kind) && !isSourcingTask(act)) addTextsToKindIndex(ctx, cache.byKind, act.kind, act.id, taskDuplicateTexts(ctx, act));
+        if (cache.strictSet.has(act.kind) && !isSourcingTask(act)) addTextsToKindIndex(ctx, cache.byKind, act.kind, act.id, taskDuplicateTexts(ctx, act), questionScopeOf(act));
         continue;
       }
       const meta = repoMeta?.get(id);
       if (meta) {
         cache.indexed.add(id);
-        if (cache.strictSet.has(meta.kind)) addTextsToKindIndex(ctx, cache.byKind, meta.kind, id, [meta.title]);
+        if (cache.strictSet.has(meta.kind)) addTextsToKindIndex(ctx, cache.byKind, meta.kind, id, [meta.title], meta.scope);
         continue;
       }
       if (!id.startsWith("TASK-")) {
@@ -1617,11 +1677,11 @@ export function answeredDuplicateIndex(
     }
     if (dbMissing.length > 0) {
       const missingJson = JSON.stringify(dbMissing);
-      for (const r of readAll<{ id: string; kind: string; title: string; synthetic: number; subject: string | null }>(
+      for (const r of readAll<{ id: string; kind: string; title: string; synthetic: number; subject: string | null; baseline: string; targets: string }>(
         ctx.db,
-        (sql) => sql`SELECT id, kind, title, synthetic, subject FROM tasks WHERE id IN (SELECT value FROM json_each(${missingJson})) AND kind IN ${sql.in(strictKinds)} ORDER BY id`,
+        (sql) => sql`SELECT id, kind, title, synthetic, subject, baseline, targets FROM tasks WHERE id IN (SELECT value FROM json_each(${missingJson})) AND kind IN ${sql.in(strictKinds)} ORDER BY id`,
       )) {
-        if (!isSourcingTask(r)) addTextsToKindIndex(ctx, cache.byKind, r.kind, r.id, taskDuplicateTexts(ctx, r));
+        if (!isSourcingTask(r)) addTextsToKindIndex(ctx, cache.byKind, r.kind, r.id, taskDuplicateTexts(ctx, r), questionScopeOf(r));
       }
       for (const id of dbMissing) cache.indexed.add(id);
     }
@@ -1715,7 +1775,51 @@ export function hasPendingAnswer(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): boo
  * Bulk lookup equivalent to `answerOf(ctx, t) !== null` and `hasPendingAnswer(ctx, t)` across all answerable tasks
  * (in-memory repo index + 2 PR/submission queries instead of 3*N queries in hot dispatch and import loops).
  */
+interface AnsweredOrPendingMemo {
+  repo: RepoContent | null;
+  stamp: string;
+  answered: Set<string>;
+  pending: Set<string>;
+}
+const answeredOrPendingMemoCache = new WeakMap<Db, AnsweredOrPendingMemo>();
+
+function answeredOrPendingStamp(ctx: Ctx): string {
+  const row = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [r] = yield* sql<{
+        sub_n: number;
+        sub_max: number;
+        sub_cf: number;
+        sub_nz: number;
+        pr_n: number;
+        pr_open: number;
+        pr_merged: number;
+        pr_leased: number;
+        lease_n: number;
+      }>`SELECT
+        (SELECT COUNT(*) FROM submissions) AS sub_n,
+        (SELECT COALESCE(MAX(rowid), 0) FROM submissions) AS sub_max,
+        (SELECT COUNT(*) FROM submissions WHERE closing = 1 OR finding_id IS NOT NULL) AS sub_cf,
+        (SELECT COUNT(*) FROM submissions WHERE closing != 0) AS sub_nz,
+        (SELECT COUNT(*) FROM prs) AS pr_n,
+        (SELECT COUNT(*) FROM prs WHERE state = 'open') AS pr_open,
+        (SELECT COUNT(*) FROM prs WHERE state = 'merged') AS pr_merged,
+        (SELECT COUNT(*) FROM prs WHERE lease IS NOT NULL) AS pr_leased,
+        (SELECT COUNT(*) FROM leases) AS lease_n`;
+      return r;
+    }),
+  );
+  return `${row?.sub_n ?? 0}:${row?.sub_max ?? 0}:${row?.sub_cf ?? 0}:${row?.sub_nz ?? 0}:${row?.pr_n ?? 0}:${row?.pr_open ?? 0}:${row?.pr_merged ?? 0}:${row?.pr_leased ?? 0}:${row?.lease_n ?? 0}`;
+}
+
 export function answeredOrPendingTaskIds(ctx: Ctx): { answered: Set<string>; pending: Set<string> } {
+  const stamp = answeredOrPendingStamp(ctx);
+  const hit = answeredOrPendingMemoCache.get(ctx.db);
+  if (hit && hit.repo === ctx.repo && hit.stamp === stamp) {
+    return { answered: hit.answered, pending: hit.pending };
+  }
   const answered = new Set<string>();
   const pending = new Set<string>();
   const idx = ctx.repo ? answerIndex(ctx.repo) : null;
@@ -1762,6 +1866,7 @@ export function answeredOrPendingTaskIds(ctx: Ctx): { answered: Set<string>; pen
     if (r.state === "merged") answered.add(r.task);
     else pending.add(r.task);
   }
+  answeredOrPendingMemoCache.set(ctx.db, { repo: ctx.repo, stamp, answered, pending });
   return { answered, pending };
 }
 
@@ -1806,6 +1911,20 @@ export function withheld(
   }
   const row = t.synthetic !== undefined ? t : taskRow(ctx, t.id);
   if (isMisalignmentTask(row)) return null;
+  if (isFocusLabTask(row)) {
+    const full = row && "slots" in row && row.slots !== undefined ? row : taskRow(ctx, t.id);
+    const slots = Number(full?.slots ?? 0);
+    if (slots === UNBOUNDED) return null;
+    const counts = slotCounts(ctx, t.id);
+    const openSlots = Math.max(0, slots - counts.active - counts.fulfilled);
+    const reservedCount = readOne<{ n: number }>(
+      ctx.db,
+      (sql) => sql`SELECT COUNT(*) AS n FROM lease_reservations
+        WHERE task = ${t.id} AND state = 'pending' AND expires_at > ${nowIso}
+          AND (${excludeHolder} < 0 OR holder != ${excludeHolder})`,
+    )?.n ?? 0;
+    return reservedCount >= openSlots ? "in-progress" : null;
+  }
   if (answerOf(ctx, t) !== null) return "answered";
   if (readOne<{ x: number }>(
     ctx.db,
@@ -1829,18 +1948,21 @@ export function withheld(
 export function withheldSets(
   ctx: Ctx,
   pre?: { answered: Set<string>; pending: Set<string> },
-): { answered: Set<string>; inReview: Set<string>; held: Set<string>; reserved: Set<string> } {
+): { answered: Set<string>; inReview: Set<string>; held: Set<string>; reserved: Set<string>; reservedCounts: Map<string, number> } {
   const { answered, pending } = pre ?? answeredOrPendingTaskIds(ctx);
   const nowIso = iso(ctx.now());
   const held = new Set(readAll<{ task: string }>(ctx.db, (sql) => sql`SELECT DISTINCT task FROM leases WHERE state = 'active'`).map((r) => r.task));
-  const reserved = new Set(
-    readAll<{ task: string }>(
-      ctx.db,
-      (sql) => sql`SELECT DISTINCT task FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso}`,
-    ).map((r) => r.task),
-  );
-  for (const tid of reserved) held.add(tid);
-  return { answered, inReview: pending, held, reserved };
+  const reserved = new Set<string>();
+  const reservedCounts = new Map<string, number>();
+  for (const r of readAll<{ task: string; n: number }>(
+    ctx.db,
+    (sql) => sql`SELECT task, COUNT(*) AS n FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso} GROUP BY task`,
+  )) {
+    reserved.add(r.task);
+    reservedCounts.set(r.task, r.n);
+    held.add(r.task);
+  }
+  return { answered, inReview: pending, held, reserved, reservedCounts };
 }
 
 /** Direct human-asked swarm questions (`ASK-*#question` not produced by a `#sourcing` batch). */
@@ -1980,6 +2102,9 @@ export function settleAnswered(
 ): "retired" | "reopened" | null {
   const t = taskRow(ctx, taskId);
   if (!t || !answerableKinds(ctx).includes(t.kind) || isMisalignmentTask(t)) return null;
+  if (isFocusLabTask(t)) {
+    return maybeSpawnFocusSynthesis(ctx, t, requestId, actor) ? "retired" : null;
+  }
   const ans = answerOf(ctx, t);
   if (ans) noteAnsweredDuplicate(ctx, t);
   const now = iso(ctx.now());
@@ -2018,11 +2143,50 @@ export function settleAnswered(
   return "retired";
 }
 
+export const DIGEST_IMPORTED = "task.digest-imported";
+
+/** Identity of a published digest from its front matter. Lean checkouts may not hold the body. */
+export function digestFingerprint(node: RecordFile<unknown>): string {
+  return recordContentSha256({ path: node.path, data: node.data, body: "" });
+}
+
+/**
+ * Whether the digest on `main` includes this merged task's work. A refresh often keeps the task and lease of the
+ * first round and may recompute its inputs, so compare with the digest recorded at assignment (null = there was none).
+ * Tasks from before that field count any published digest: at worst they get one extra refresh round.
+ */
+export function digestArrived(synthesis: string | null, node: RecordFile<unknown> | undefined): boolean {
+  if (!node) return false;
+  const prior = parseJson<{ prior_digest?: string | null }>(synthesis ?? "{}", {}).prior_digest;
+  return prior === undefined || prior !== digestFingerprint(node);
+}
+
+/** Record the first import of each merged digest, so a digest removed later is not mistaken for one still on its way. */
+function recordImportedDigests(ctx: Ctx, repo: RepoContent, requestId: string, actor: string): void {
+  const digests = new Map<string, RecordFile<unknown>>();
+  for (const n of repo.nodes) if (n.data.type === "web-digest") digests.set(`${n.data.id}#digest`, n);
+  if (digests.size === 0) return;
+  const rows = readAll<{ id: string; subject: string; synthesis: string | null }>(
+    ctx.db,
+    (sql) => sql`SELECT t.id, t.subject,
+        (SELECT data FROM audit WHERE object = t.id AND op = 'task.synthesize' ORDER BY seq LIMIT 1) AS synthesis
+      FROM tasks t WHERE t.kind = 'graph-curation' AND t.synthetic = 1 AND t.subject LIKE '%#digest' AND t.base_state = 'done'
+        AND (SELECT json_extract(data, '$.rule') FROM audit WHERE object = t.id AND op = 'task.state' ORDER BY seq DESC LIMIT 1) = 'answered-merged'
+        AND NOT EXISTS (SELECT 1 FROM audit WHERE object = t.id AND op = ${DIGEST_IMPORTED})
+      ORDER BY t.id`,
+  );
+  for (const t of rows) {
+    if (!digestArrived(t.synthesis, digests.get(t.subject))) continue;
+    appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: DIGEST_IMPORTED, object: t.id, request_id: requestId });
+  }
+}
+
 /**
  * On every import: record when an answerable task becomes answered or unanswered (audit `task.answered` /
  * `task.unanswered`; the latest `task.answered` bounds the answer time), retire or reopen it, and retire any open
- * `single_answer_kinds` task (with no active lease and no open PR) whose title semantically duplicates an
- * already-merged graveyard/finding record or already-answered task.
+ * `single_answer_kinds` task (with no active lease and no open PR) that has the identical exact question,
+ * scope, baseline and target set as an already-answered task of the same kind. Merged record titles and prose are advisory
+ * only; a record answers a task solely through gate-bound front-matter provenance (`answerIndex`).
  */
 function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
   const ak = answerableKinds(ctx);
@@ -2040,6 +2204,10 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
     (sql) => sql`SELECT * FROM tasks WHERE kind IN ${sql.in(ak)} AND base_state IN ('open', 'done') ORDER BY id`,
   );
   for (const t of tasks) {
+    if (t.base_state === "open" && isFocusLabTask(t)) {
+      if (maybeSpawnFocusSynthesis(ctx, t, requestId, actor)) t.base_state = "done";
+      continue;
+    }
     const last = lastOp.get(t.id);
     const hasAns = answered.has(t.id);
     if (!hasAns && last !== "task.answered" && t.base_state === "open") continue;
@@ -2071,66 +2239,44 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
       if (settleAnswered(ctx, t.id, requestId, actor) === "retired") t.base_state = "done";
     }
   }
-  // Semantic duplicate retirement for single_answer_kinds, strictly scoped by task kind so deliverables of one kind
-  // (e.g. lead-research / findings / graveyard) never retire open tasks of another kind (e.g. proof-new, explainer-module).
+  // Exact duplicate-question retirement for single_answer_kinds, strictly scoped by task kind, baseline, targets
+  // and exact question text (operators, punctuation and case preserved). Deliverables of one kind never retire tasks of another kind, and record prose or
+  // title similarity is never evidence here.
   const strictList = singleAnswerKinds(ctx);
   const strictSet = new Set(strictList);
   if (strictSet.size === 0) return;
-  const dupByKind = new Map<string, TitleIndex>();
-  const idxFor = (kind: string): TitleIndex => {
+  const dupByKind = new Map<string, QuestionMatchIndex>();
+  const idxFor = (kind: string): QuestionMatchIndex => {
     let idx = dupByKind.get(kind);
     if (!idx) {
-      idx = new TitleIndex(ctx.policy);
+      idx = new QuestionMatchIndex(ctx.policy);
       dupByKind.set(kind, idx);
     }
     return idx;
   };
-  const kindHasPath = (kind: string, prefix: string): boolean =>
-    (ctx.policy.paths.kinds[kind] ?? []).some((p) => p.startsWith(prefix));
-  const grvKinds = strictList.filter((k) => kindHasPath(k, "graveyard/"));
-  const fndKinds = strictList.filter((k) => kindHasPath(k, "findings/"));
-  if (ctx.repo) {
-    if (grvKinds.length > 0) {
-      for (const g of ctx.repo.graveyard) {
-        if (typeof g.data.id === "string" && typeof g.data.title === "string") {
-          for (const k of grvKinds) idxFor(k).add(g.data.id, g.data.title);
-        }
-      }
-    }
-    if (fndKinds.length > 0) {
-      for (const b of ctx.repo.findings) {
-        if (b.withdrawal) continue;
-        if (typeof b.finding.data.id === "string") {
-          for (const k of fndKinds) {
-            if (typeof b.finding.data.title === "string") idxFor(k).add(b.finding.data.id, b.finding.data.title);
-            if (typeof b.finding.data.claim === "string") idxFor(k).add(b.finding.data.id, b.finding.data.claim);
-          }
-        }
-      }
-    }
-  }
   for (const t of tasks) {
-    if (answered.has(t.id) && strictSet.has(t.kind) && !isSourcingTask(t)) {
-      const kIdx = idxFor(t.kind);
-      for (const text of taskDuplicateTexts(ctx, t)) kIdx.add(t.id, text);
+    if (answered.has(t.id) && strictSet.has(t.kind) && !isSourcingTask(t) && !isFocusSymposiumTask(t)) {
+      idxFor(t.kind).add(t.id, taskDuplicateTexts(ctx, t), questionScopeOf(t));
     }
   }
   const held = new Set(readAll<{ task: string }>(ctx.db, (sql) => sql`SELECT DISTINCT task FROM leases WHERE state = 'active'`).map((r) => r.task));
   const now = iso(ctx.now());
   for (const t of tasks) {
     if (!strictSet.has(t.kind)) continue;
-    if (isSourcingTask(t)) continue;
+    // Old duplicate retirements must stay closed when a later digest round already exists.
+    if (isSourcingTask(t) || isDigestTask(t) || isFocusSymposiumTask(t)) continue;
     const kindIdx = dupByKind.get(t.kind);
     const texts = taskDuplicateTexts(ctx, t);
+    const scope = questionScopeOf(t);
     if (t.base_state === "done") {
       if (answered.has(t.id)) continue;
       if (lastAnsweredRetireRule(ctx, t.id) !== "duplicate-answered") continue;
-      const hit = kindIdx?.matchAny(texts, t.id) ?? null;
+      const hit = kindIdx?.matchQuestion(texts, scope, t.id) ?? null;
       if (!hit) settleAnswered(ctx, t.id, requestId, actor, { duplicateMatch: null });
       continue;
     }
     if (t.base_state !== "open" || answered.has(t.id) || held.has(t.id) || pending.has(t.id)) continue;
-    const hit = kindIdx?.matchAny(texts, t.id) ?? null;
+    const hit = kindIdx?.matchQuestion(texts, scope, t.id) ?? null;
     if (!hit) continue;
     writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
     appendAudit(ctx.db, {
@@ -2143,7 +2289,7 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
 }
 
 const SUPPORT_V = new Set(["valid", "valid-narrower"]);
-const REFUTE_V = new Set(["invalid", "not-reproducible", "out-of-scope"]);
+const REFUTE_V = new Set(["invalid", "not-reproducible", "out-of-scope", "trivial"]);
 
 /**
  * Matched reviews from the decided outcome, on every import (ADR 0032). Before this, matched was only ever set by a
@@ -2177,6 +2323,8 @@ export function taskDisplayTitle(t: Pick<TaskRow, "synthetic" | "kind" | "subjec
     if (ask) return `Question: ${ask[1]}`;
     const focus = /^(IMN-\d+)#focus$/.exec(t.subject ?? "");
     if (focus) return `Implementer focus: ${focus[1]}`;
+    const focusSynth = /^(IMN-\d+)#focus-synthesis$/.exec(t.subject ?? "");
+    if (focusSynth) return `Implementer symposium synthesis: ${focusSynth[1]}`;
     if (LEAD_AUTO_ID.test(t.subject ?? "")) return `Follow-up: ${t.subject}`;
   }
   return t.title;
@@ -2206,6 +2354,11 @@ interface Occupancy {
   holders: readonly { holder: number; id: string; login: string | null }[];
 }
 
+/** Active task window (ADR 0041): an open task waiting in the backlog is `backlog`, not `open`, while the window is on. */
+function catalogTaskState(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typeof TaskSummary.fields>, counts: SlotCounts): string {
+  return isBacklogged(ctx, t) ? "backlog" : liveState(ctx, t, counts);
+}
+
 function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typeof TaskSummary.fields>, pre?: Occupancy) {
   // Without a preloaded read, apply the same deadline rule as `readOccupancy` and the board (issue 13279).
   const now = pre ? "" : iso(ctx.now());
@@ -2220,11 +2373,8 @@ function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typ
     (sql) => sql`SELECT l.holder, l.id, p.login FROM leases l JOIN (SELECT ${now} AS now) clock LEFT JOIN people p ON p.id = l.holder
      WHERE l.task = ${t.id} AND ${sql.literal(LIVE_LEASE_SQL)} ORDER BY l.slot`,
   );
-  // Active task window (ADR 0041): an open task waiting in the backlog is shown as `backlog`, not `open`: it cannot be
-  // claimed yet. Never while the window is off.
-  const waiting = isBacklogged(ctx, t);
   return {
-    state: waiting ? "backlog" : liveState(ctx, t, counts),
+    state: catalogTaskState(ctx, t, counts),
     slots: t.slots,
     active: counts.active,
     fulfilled: counts.fulfilled,
@@ -2235,16 +2385,20 @@ function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typ
 
 export type PublicWithheld = Withheld | "guardrail-held";
 
-export function taskPublic(
+interface CatalogWithheldSets {
+  strictSet: ReadonlySet<string>;
+  sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> };
+}
+
+function publicTaskWithheld(
   ctx: Ctx,
   t: typeof PublicCatalogRow.Type,
-  pre?: Occupancy,
-  strict?: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null,
+  state: string,
+  strict?: CatalogWithheldSets | null,
   guardrailHeld?: ReadonlySet<string>,
-) {
-  const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
+): PublicWithheld | null {
   let withheldReason: PublicWithheld | null = null;
-  if (state === "open" && !isMisalignmentTask(t)) {
+  if (state === "open" && !isMisalignmentTask(t) && !isFocusLabTask(t)) {
     if (strict) {
       if (strict.strictSet.has(t.kind)) {
         withheldReason = strict.sets.answered.has(t.id)
@@ -2262,6 +2416,18 @@ export function taskPublic(
   if (state === "open" && !withheldReason && (guardrailHeld ? guardrailHeld.has(t.id) : isGuardrailHeld(ctx, t.id))) {
     withheldReason = "guardrail-held";
   }
+  return withheldReason;
+}
+
+export function taskPublic(
+  ctx: Ctx,
+  t: typeof PublicCatalogRow.Type,
+  pre?: Occupancy,
+  strict?: CatalogWithheldSets | null,
+  guardrailHeld?: ReadonlySet<string>,
+) {
+  const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
+  const withheldReason = publicTaskWithheld(ctx, t, state, strict, guardrailHeld);
   return {
     id: t.id,
     kind: t.kind,
@@ -2391,7 +2557,9 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
       if (parsed) guardrailReleases.push({ task: r.task, ...parsed });
     }
   }
-  const guardrailHeld = guardrailPol ? heldTaskIdsFromReleases(guardrailPol, guardrailReleases) : new Set<string>();
+  const guardrailHeld = guardrailPol
+    ? heldTaskIdsFromReleases(guardrailPol, withEffectiveGuardrailProbation(ctx, guardrailReleases))
+    : new Set<string>();
   return { answered, inReview, held, guardrailHeld };
 });
 
@@ -2400,17 +2568,41 @@ function backlogFilter(ctx: Ctx, includeBacklog: boolean) {
   return !includeBacklog && taskWindow(ctx).enabled ? "WHERE NOT (base_state = 'open' AND backlog = 1)" : "";
 }
 
-/** Detail uses the same projection with an indexed predicate on each of the four reads. */
-export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true) {
+/** Filters and bounded page requested for the public task catalog. */
+export interface TaskCatalogQuery {
+  /** Exact task kind; an empty or omitted value does not filter. */
+  kind?: string;
+  /** Live task state; an empty or omitted value does not filter. */
+  state?: string;
+  /** Keep only open tasks without a withheld reason and outside `leases.review_kinds`. */
+  claimable?: boolean;
+  /** Zero-based offset into the filtered catalog. */
+  offset?: number;
+  /** Maximum rows to project and return; omitted returns every remaining row. */
+  limit?: number;
+}
+
+const readTaskCatalogCore = Effect.fn("Tasks.catalogCore")(function* (
+  ctx: Ctx,
+  id: string | undefined,
+  mode: "strict" | "public",
+  includeBacklog: boolean,
+  query?: TaskCatalogQuery,
+  researchBlockers?: readonly string[],
+) {
   const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql`SELECT ${sql.literal(catalogColumns)} FROM tasks
-    ${id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`} ORDER BY id`;
+  // Bound scheduled reads to the active question window and tasks with repeated blockers.
+  const filter = researchBlockers !== undefined
+    ? sql`WHERE base_state = 'open' AND (${taskWindow(ctx).enabled ? 1 : 0} = 0 OR backlog = 0)
+        AND (kind = 'lead-research' OR id IN (SELECT value FROM json_each(${JSON.stringify(researchBlockers)})))`
+    : id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`;
+  const rows = yield* sql`SELECT ${sql.literal(catalogColumns)} FROM tasks ${filter} ORDER BY id`;
   const tasks = yield* (mode === "public" ? decodePublicCatalog : decodeCatalog)(rows);
-  if (!tasks.length) return [];
+  if (!tasks.length) return { total: 0, tasks: [] };
   const occupancy = yield* readOccupancy(iso(ctx.now()), id);
   const strictList = id === undefined ? singleAnswerKinds(ctx) : [];
   const pol = id === undefined ? guardrailPolicy(ctx) : null;
-  let strict: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null = null;
+  let strict: CatalogWithheldSets | null = null;
   let guardrailHeld: Set<string> | undefined;
   if (id === undefined && pol) {
     if (strictList.length > 0) {
@@ -2425,7 +2617,7 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
           FROM leases l
           LEFT JOIN people p ON p.id = l.holder
           WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
-        for (const tid of heldTaskIdsFromReleases(pol, releaseRows)) guardrailHeld.add(tid);
+        for (const tid of heldTaskIdsFromReleases(pol, withEffectiveGuardrailProbation(ctx, releaseRows))) guardrailHeld.add(tid);
       }
     }
     if (pol.heldFrom) {
@@ -2434,7 +2626,46 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
       }
     }
   }
-  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld));
+  const kind = query?.kind || undefined;
+  const wantedState = query?.state || undefined;
+  const claimable = Boolean(query?.claimable);
+  const reviewKinds = claimable ? new Set(ctx.policy.leases.review_kinds ?? []) : null;
+  const filtered = query && (kind || wantedState || claimable)
+    ? tasks.filter((t) => {
+        if (kind && t.kind !== kind) return false;
+        if (!wantedState && !claimable) return true;
+        const state = catalogTaskState(ctx, t, occupancy(t.id).counts);
+        if (wantedState && state !== wantedState) return false;
+        if (!claimable) return true;
+        return state === "open"
+          && !reviewKinds!.has(t.kind)
+          && publicTaskWithheld(ctx, t, state, strict, guardrailHeld) === null;
+      })
+    : tasks;
+  const offset = Math.max(0, Math.floor(query?.offset ?? 0));
+  const limit = query?.limit;
+  const page = limit === undefined
+    ? filtered.slice(offset)
+    : filtered.slice(offset, offset + Math.max(0, Math.floor(limit)));
+  return {
+    total: filtered.length,
+    tasks: page.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld)),
+  };
+});
+
+/** Public task catalog page with filters and pagination applied before projection of the returned rows. */
+export const readTaskCatalogPage = Effect.fn("Tasks.catalogPage")(function* (
+  ctx: Ctx,
+  query: TaskCatalogQuery = {},
+  mode: "strict" | "public" = "public",
+  includeBacklog = true,
+) {
+  return yield* readTaskCatalogCore(ctx, undefined, mode, includeBacklog, query);
+});
+
+/** Detail uses the same projection with an indexed predicate on each of the four reads. */
+export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true, researchBlockers?: readonly string[]) {
+  return (yield* readTaskCatalogCore(ctx, id, mode, includeBacklog, undefined, researchBlockers)).tasks;
 });
 
 /** Only generated tasks need board labels in the snapshot; the site reads other labels from task files. */

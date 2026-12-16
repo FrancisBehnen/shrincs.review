@@ -217,7 +217,8 @@ describe("internal HMAC routes", () => {
     expect(meta("name", "twitter:card")).toBe("summary_large_image");
     expect(meta("name", "twitter:image")).toBe(meta("property", "og:image"));
     expect(html).not.toContain("<script");
-    expect(html).not.toContain("onerror");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt; text");
+    expect(html).not.toMatch(/<img|<[^>]*onerror/);
     const snap = (await (await env.req("GET", "/api/v1/snapshot")).json()) as any;
     expect(snap.intake.map((i: any) => i.id)).toContain(fnd);
 
@@ -311,6 +312,9 @@ describe("ledger, reports, badge actions, admin", () => {
     await env.internal("/internal/events", { type: "ledger.post", person: 440, centipoints: 1000, event: "finding-accepted", subject: "FND-000001" });
     await env.internal("/internal/events", { type: "ledger.reverse", seq: 1 });
     const l = (await (await env.req("GET", "/api/v1/me/ledger", { token: t })).json()) as any;
+    expect(l.generated_at).toBe(env.clock.now().toISOString());
+    expect(l.ledger_entry_count).toBe(2);
+    expect(l.ledger_max_seq).toBe(2);
     expect(l.entries).toHaveLength(2);
     expect(l.entries[1]).toMatchObject({ event: "reversal", centipoints: -1000, reverses: 1, policy_version: POLICY.points.version });
     expect(l.total_centipoints).toBe(0);
@@ -382,7 +386,7 @@ describe("ledger, reports, badge actions, admin", () => {
 describe("public reads", () => {
   it("protocol, status, tasks with live counts, leases, snapshot are cached 15 s", async () => {
     const env = makeEnv();
-    const p = (await (await env.req("GET", "/api/v1/protocol/0.3.9")).json()) as any;
+    const p = (await (await env.req("GET", "/api/v1/protocol/0.3.10")).json()) as any;
     expect(p.sha256).toBe(sha256(p.text));
     expect((await env.req("GET", "/api/v1/protocol/9.9.9")).status).toBe(404);
     const t = await contributor(env, 470, "pub");
@@ -399,7 +403,9 @@ describe("public reads", () => {
     const snap = (await (await env.req("GET", "/api/v1/snapshot")).json()) as any;
     expect(snap.schema).toBe("shrincs-api-snapshot/1");
     expect(snap.people[0]).not.toHaveProperty("capability");
-    expect(Object.keys(snap)).toEqual(["schema", "generated_at", "status", "tasks", "leases", "audit", "ledger", "people", "intake", "orchestrator_runs", "follow_ups", "escalations_closed", "require_final_auto_review", "implementer", "designations", "questions", "guardrails"]);
+    expect(Object.keys(snap)).toEqual(["schema", "generated_at", "ledger_entry_count", "ledger_max_seq", "status", "tasks", "leases", "audit", "ledger", "people", "intake", "orchestrator_runs", "follow_ups", "escalations_closed", "require_final_auto_review", "implementer", "designations", "execution_attestations", "questions", "research", "guardrails", "mirrors"]);
+    expect(snap.ledger_entry_count).toBe(snap.ledger.length);
+    expect(snap.ledger_max_seq).toBe(snap.ledger.length > 0 ? snap.ledger[snap.ledger.length - 1].seq : null);
   });
   it("follow-ups from merged deliverables appear enveloped in the snapshot and GET /follow-ups (ADR 0016)", async () => {
     const env = makeEnv();

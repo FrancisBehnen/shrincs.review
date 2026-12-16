@@ -1,15 +1,17 @@
 // MCP server (ADR 0029): handshake, tools, limits, envelopes, private-field scan, rate limit, bad requests.
-import { existsSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isEnvelope } from "@shrincs/checker";
 import { Effect } from "effect";
+import { decisionRec, reviewRec } from "../../checker/test/fixtures.ts";
 import { all, run } from "../src/db.ts";
 import { corpus } from "../src/mcp/corpus.ts";
-import { TOOLS } from "../src/mcp/tools.ts";
+import { TOOLS, narrowHint } from "../src/mcp/tools.ts";
 import { mcpChecks } from "../../scripts/smoke/checks.ts";
 import { SmokeRuntime } from "../../scripts/smoke/runtime.ts";
-import { FIXTURE, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
+import { FIXTURE, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
 
 const H = { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" };
 let seq = 0;
@@ -143,7 +145,7 @@ describe("MCP tools on the real repo", () => {
 
   it("status, baseline and the as-deployed lane", async () => {
     const s = (await call(env, "status")).data as { protocol: { version: string }; baseline: { current: string }; counts: Record<string, number> };
-    expect(s.protocol.version).toBe("0.3.9");
+    expect(s.protocol.version).toBe("0.3.10");
     expect(s.baseline.current).toBe("R4");
     expect(s.counts.finding).toBeGreaterThan(0);
     const b = (await call(env, "baseline", { lane: "as-deployed" })).data as { pins: { id: string; as_deployed: { spec_commit: string | null; commits_behind_canonical: number | null } }[]; spec_version_map: { chain: unknown[] } };
@@ -303,6 +305,50 @@ describe("MCP tools on the real repo", () => {
   });
 });
 
+describe("Independent review context", () => {
+  it("keeps peer conclusions and their effects out of the prompt and every suggested view until comparison", async () => {
+    const env = makeEnv();
+    const id = "FND-000001";
+    const repo = structuredClone(env.ctx.repo!);
+    const finding = repo.findings.find((f) => f.finding.data.id === id)!;
+    finding.reviews.push(reviewRec(id, 7654, "valid-narrower", "critical", {
+      title: "PEER-TITLE", summary: "PEER-SUMMARY", narrower_claim: "PEER-SCOPE", reproduction: "reproduced",
+    }));
+    finding.decisions.push(decisionRec(id, { title: "PEER-DECISION", reason: "PEER-REASON", outcome: "accepted", verified_severity: "critical" }));
+    env.ctx.repo = repo;
+    run(env.ctx.db, `INSERT INTO implementer_entries (id, kind, subject, author, version, body, at) VALUES
+      ('CTX-000001', 'context', 'FND-000001', 2234, 1, 'Original context', '2026-12-10T00:00:00Z'),
+      ('ASK-000012', 'second-look', 'FND-000001', 2234, 1, 'PEER-SECOND-LOOK', '2026-12-10T00:00:01Z')`);
+    const hidden = /PEER-|REV-\d|DEC-\d|verified_severity|critical|evidence_summary|risk_score|prior_reviews|reproduced|approved|accepted/;
+    const prompt = (await rpcRaw(env, "prompts/get", { name: "review-finding", arguments: { finding_id: id } })).json.result;
+    expect(JSON.stringify(prompt)).toContain("Original context");
+    expect(JSON.stringify(prompt)).not.toMatch(hidden);
+    for (const tool of ["context_pack", "topic_synthesis", "lineage_tree", "graph_neighbors"]) {
+      const args = tool === "context_pack" || tool === "topic_synthesis" ? { target: id } : { id };
+      const result = await call(env, tool, { ...args, review_subject: id });
+      expect(result.data).toMatchObject({ view: "independent", comparison: { tool: "context_pack", args: { target: id } } });
+      expect(result.raw).not.toMatch(hidden);
+      if (tool === "context_pack") expect(result.data?.subject).toMatchObject({
+        claim: { _untrusted: true }, implementer_context: [{ label: "Implementer", body: { _untrusted: true } }],
+      });
+    }
+    expect((await call(env, "context_pack", { target: "SPC-state", review_subject: id })).error?.code).toBe(-32602);
+    expect((await call(env, "context_pack", { target: id, review_subject: id, question: "PEER-TITLE" })).error?.code).toBe(-32602);
+    const comparison = await call(env, "context_pack", { target: id });
+    expect(comparison.raw).toContain("PEER-TITLE");
+    expect(comparison.raw).toContain("PEER-DECISION");
+    expect(comparison.data).toMatchObject({ prior_reviews: { total: 2 }, snapshot: { baseline: "R0" } });
+  });
+
+  it("distinguishes unavailable records from an empty bounded search", async () => {
+    const env = makeEnv();
+    const query = { question: "unmatchedfixturephrase" };
+    expect((await call(env, "context_pack", query)).data).toMatchObject({ availability: "available", matched_total: 0 });
+    env.ctx.repo = null;
+    expect((await call(env, "context_pack", query)).data).toMatchObject({ availability: "unavailable", snapshot: null });
+  });
+});
+
 describe("MCP serves public data only", () => {
   it("no private field or value reaches any tool, resource or prompt output", async () => {
     const env = makeEnv({ root: FIXTURE });
@@ -373,6 +419,9 @@ describe("MCP serves public data only", () => {
       "claim: Under a specific input, the specification text disagrees with the code.",
       "targets: [SPC-example]",
       "baseline: R0",
+      "pins:",
+      "  - pin: PIN-R0-bip",
+      "    path: SHRINCS.md",
       "claimed_severity: informational",
       "severity_argument: Clarity discrepancy only.",
       "assumptions: [none]",
@@ -575,6 +624,53 @@ describe("MCP serves public data only", () => {
     expect(rSameDayCross.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
   });
 
+  it("validate_draft counts prior work only where the gate indexes it: targets, subject, about or refutes, not cites (#43203)", async () => {
+    const grv = (id: string, created: string, lease: string, subject: string, links: string[]) => [
+      "---", `id: ${id}`, "type: graveyard", "title: Prior work index check", "summary: Checked a boundary.", "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.7\", guardrail_encountered: false }",
+      `created: "${created}"`, `updated: "${created}"`, "baseline: R0", "license: MIT", `lease: ${lease}`, "kind: null-result",
+      `subject: ${subject}`, "reason_code: claim-survived", "what_was_tried: Tested the boundary inputs.", "where_it_broke: All tested inputs held.",
+      "links:", ...links, "---", "Invariant held.",
+    ].join("\n");
+    const root = mkdtempSync(join(tmpdir(), "mcp-prior-index-"));
+    try {
+      cpSync(FIXTURE, root, { recursive: true });
+      mkdirSync(join(root, "graveyard"), { recursive: true });
+      // An older record that only cites SPC-lonely: the gate does not index it under SPC-lonely.
+      writeFileSync(join(root, "graveyard", "GRV-000500.md"), grv("GRV-000500", "2026-12-02", "LSE-000500", "SPC-other",
+        ["  - type: about", "    target: SPC-other", "  - type: cites", "    target: SPC-lonely"]));
+      const env = makeEnv({ root });
+      const draft = (id: string, subject: string) => grv(id, "2026-12-15", "LSE-000099", subject, ["  - type: about", `    target: ${subject}`]);
+      const lonely = (await call(env, "validate_draft", { path: "graveyard/GRV-099905.md", content: draft("GRV-099905", "SPC-lonely") })).data as { issues: { rule: string }[] };
+      expect(lonely.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+      // The same record is prior work on SPC-other, where it is anchored by its subject.
+      const other = (await call(env, "validate_draft", { path: "graveyard/GRV-099906.md", content: draft("GRV-099906", "SPC-other") })).data as { issues: { rule: string; level: string; message: string }[] };
+      expect(other.issues.find((i) => i.rule === "prior-work.citation-required")).toMatchObject({ level: "error", message: expect.stringContaining("GRV-000500") });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("validate_draft names the index revision for an unknown link target and how the gate treats it (#48214, #37082)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const content = [
+      "---", "id: CON-unknown-target", "type: concept", "title: Unknown target", "summary: Links a record that is not merged.", "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\", guardrail_encountered: false }",
+      'created: "2026-12-15"', 'updated: "2026-12-15"', "license: MIT", "links:", "  - type: related", "    target: CON-not-merged-yet", "---", "Body.",
+    ].join("\n");
+    const r = (await call(env, "validate_draft", { path: "graph/concepts/CON-unknown-target.md", content })).data as { issues: { rule: string; level: string; message: string }[] };
+    const flag = r.issues.find((i) => i.rule === "link.unknown-target");
+    expect(flag?.level).toBe("flag");
+    expect(flag?.message).toMatch(/index built \S+, content of \S+/);
+    expect(flag?.message).toContain("the gate fails a reference to a record that is not on main");
+  });
+
+  it("the oversize hint names only arguments the tool accepts (#47481)", () => {
+    expect(narrowHint("lineage_tree")).toBe("a smaller depth");
+    expect(narrowHint("graph_neighbors")).toBe("a smaller depth, a smaller max_nodes");
+    expect(narrowHint("context_pack")).not.toContain("depth");
+  });
+
   it("topic_synthesis returns graceful uncovered response on valid uncovered targets instead of -32602 (#37199)", async () => {
     const env = makeEnv({ root: FIXTURE });
     const res = await call(env, "topic_synthesis", { target: "SPC-uncovered-xyz" });
@@ -588,6 +684,44 @@ describe("MCP serves public data only", () => {
     // Missing all inputs still returns -32602 InvalidParams.
     const bad = await rpcRaw(env, "tools/call", { name: "topic_synthesis", arguments: {} });
     expect(bad.json.error?.code).toBe(-32602);
+  });
+
+  it("finding_web refreshes tasks and generated follow-up assignments without rebuilding the corpus", async () => {
+    const policy = structuredClone(POLICY);
+    Object.assign((policy.rates as Record<string, object>).follow_ups!, { auto_task: true, auto_task_slots: 1 });
+    const env = makeEnv({ root: join(REAL_ROOT, "tests", "fixtures", "content"), policy });
+    const { db } = env.ctx;
+    const subject = "LEAD-auto-FND-000001-1";
+    const task = all<{ id: string }>(db, "SELECT id FROM tasks WHERE synthetic = 1 AND subject = ?", subject)[0]!.id;
+    const read = async () => {
+      const result = await call(env, "finding_web", { target: "SPC-state-management", depth: 0 });
+      expect(result.error).toBeUndefined();
+      const signals = result.data!.inspiration_signals as { open_questions_on_anchors: { id: string; state: string; task?: { id: string; state: string } }[] };
+      return new Map(signals.open_questions_on_anchors.map((q) => [q.id, q]));
+    };
+    run(db, "UPDATE tasks SET base_state = 'done' WHERE id = 'TASK-000001'");
+    const cached = corpus(env.ctx);
+    expect(cached.atlas.records.get("TASK-000001")?.state).toBe("done");
+    const initial = await read();
+    expect(initial.has("TASK-000001")).toBe(false);
+    expect(initial.get(subject)).toMatchObject({ state: "proposed", task: { id: task, state: "open" } });
+
+    run(db, "UPDATE tasks SET base_state = 'open' WHERE id = 'TASK-000001'");
+    const at = env.ctx.now().toISOString();
+    const later = new Date(env.ctx.now().getTime() + 60000).toISOString();
+    run(db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+      VALUES ('LSE-999921', ?, 1, 4001, 'lead-research', '{}', ?, ?, ?, ?, 'active', ?)`, task, at, at, later, later, at);
+    const active = await read();
+    expect(active.get("TASK-000001")?.state).toBe("open");
+    expect(active.get(subject)?.task?.state).toBe("full");
+    run(db, "UPDATE leases SET expires_at = ? WHERE task = ?", at, task);
+    expect((await read()).get(subject)?.task?.state).toBe("open");
+    run(db, "UPDATE leases SET state = 'fulfilled' WHERE task = ?", task);
+    run(db, "UPDATE tasks SET base_state = 'done' WHERE id = 'TASK-000001'");
+    const closed = await read();
+    expect(closed.has(subject)).toBe(false);
+    expect(closed.has("TASK-000001")).toBe(false);
+    expect(corpus(env.ctx)).toBe(cached);
   });
 
   it("corpus uses deriveCtx and invalidates cache on prover_verified_at and same-timestamp re-designation (#38033)", () => {

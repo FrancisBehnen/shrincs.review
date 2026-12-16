@@ -1,9 +1,10 @@
 // ApiSnapshot producer (REQ-604, REQ-612, REQ-1303), content-addressed export, REQ-614 rebuild, intake HTML (REQ-1211).
 import { guardrailStats } from "./guardrail.ts";
 import { allDesignations, replayAutoReview } from "./autoreview.ts";
+import { allExecutionAttestations, replayExecutionAttestation } from "./attestations.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deriveFollowUps, effectiveKeyring, followUpViews, minisignVerifyKeyring, protocolDate, renderMarkdown, type ApiSnapshot, type SnapshotFollowUp, type SnapshotIntake, type SnapshotLease, type SnapshotLedgerEntry } from "@shrincs/checker";
+import { deriveFollowUps, effectiveKeyring, followUpViews, minisignVerifyKeyring, protocolDate, type ApiSnapshot, type SnapshotFollowUp, type SnapshotIntake, type SnapshotLease, type SnapshotLedgerEntry } from "@shrincs/checker";
 import { allAudit, auditTail, suppressed, verifyChain, type AuditEntry } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { mode, pauses } from "./controls.ts";
@@ -16,7 +17,9 @@ import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { readLedgerEntries } from "./ledger-reads.ts";
 import { publicPerson, type PersonRow } from "./people.ts";
 import { ANSWERED_RETIRED, ANSWER_REVERTED, ESCALATION_SUFFIX, FOLLOW_UP_RESTORED, ROUND_SUPERSEDED, readTaskSummaries, bumpCounter, closedEscalations, importRepo, repairTaskCounters, requireFinalAutoReview } from "./tasks.ts";
-import { FOCUS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, restoreAskTask, restoreSecondLook, snapshotSection } from "./implementers.ts";
+import { FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, restoreAskTask, restoreFocusSynthesisTask, restoreSecondLook, snapshotSection } from "./implementers.ts";
+import { mirrorSnapshotData } from "./mirror-feedback.ts";
+import { readResearchBoard } from "./research.ts";
 import { QUEUE_OP, REVIEW_OP, questionViews } from "./questions.ts";
 import { DIGEST_SUFFIX, SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restoreDigestTask, restoreSourcingTask } from "./replenish.ts";
 import { MISALIGNMENT_SUFFIX, replayGraveyardMissionAudit, restoreMisalignmentTask } from "./graveyard-mission.ts";
@@ -176,7 +179,12 @@ export const readLeases = Effect.fn("Leases.read")(function* (selection: LeaseSe
     arr.push(r.pr_url);
   }
   const notesByLease = new Map<string, { type: string; at: string; content: string }[]>();
-  const notes = "id" in selection ? [] : yield* decodeNotes(yield* sql`SELECT lease, type, at, content FROM notes WHERE ${selected} ORDER BY lease, seq`);
+  // The HTTP snapshot (`recentSince`) spans tens of thousands of historical closed leases whose notes are never rendered
+  // by the static site; keep notes for active leases (and keep all notes in `all` exports and `active`/`graceSince` reads).
+  const notesWhere = "recentSince" in selection
+    ? sql`lease IN (SELECT id FROM leases WHERE state = 'active')`
+    : selected;
+  const notes = "id" in selection ? [] : yield* decodeNotes(yield* sql`SELECT lease, type, at, content FROM notes WHERE ${notesWhere} ORDER BY lease, seq`);
   for (const r of notes) {
     let arr = notesByLease.get(r.lease);
     if (!arr) { arr = []; notesByLease.set(r.lease, arr); }
@@ -213,9 +221,21 @@ export function intakeItems(ctx: Ctx): SnapshotIntake[] {
   return runSqlRead(ctx.db, readIntake());
 }
 
+function projectFollowUpPage(ctx: Ctx, boundary: string | undefined, offset: number, limit?: number, target?: string): SnapshotFollowUp[] {
+  if (!ctx.repo) return [];
+  const all = deriveFollowUps(ctx.repo);
+  const leads = target ? all.filter((l) => l.source === target || l.targets.includes(target)) : all;
+  return followUpViews(limit === undefined ? leads.slice(offset) : leads.slice(offset, offset + limit), boundary);
+}
+
 /** Derived follow-up leads from the last imported main (ADR 0016), text in untrusted envelopes with one boundary. */
-export function followUpItems(ctx: Ctx, boundary?: string): SnapshotFollowUp[] {
-  return ctx.repo ? followUpViews(deriveFollowUps(ctx.repo), boundary) : [];
+export function followUpItems(ctx: Ctx, boundary?: string, target?: string): SnapshotFollowUp[] {
+  return projectFollowUpPage(ctx, boundary, 0, undefined, target);
+}
+
+/** One opt-in page of derived follow-ups, slicing before untrusted envelopes are built for discarded rows. */
+export function followUpItemsPage(ctx: Ctx, offset: number, limit: number, boundary?: string, target?: string): SnapshotFollowUp[] {
+  return projectFollowUpPage(ctx, boundary, offset, limit, target);
 }
 
 /** One instant for status, lease cutoffs and time-dependent public profiles. */
@@ -245,10 +265,14 @@ const readSnapshotSegments = Effect.fn("Snapshot.segments")(function* (ctx: Ctx,
 export const readSnapshot = Effect.fn("Snapshot.read")(function* (source: Ctx, auditTailSize = 500, opts: { allTasks?: boolean } = {}) {
   const ctx = snapshotContext(source);
   const sql = yield* SqlClient.SqlClient;
+  const segments = yield* readSnapshotSegments(ctx, auditTailSize, opts.allTasks);
+  const ledgerMaxSeq = segments.ledger.length > 0 ? segments.ledger[segments.ledger.length - 1]!.seq : null;
   return {
     schema: "shrincs-api-snapshot/1",
     generated_at: iso(ctx.now()),
-    ...(yield* readSnapshotSegments(ctx, auditTailSize, opts.allTasks)),
+    ledger_entry_count: segments.ledger.length,
+    ledger_max_seq: ledgerMaxSeq,
+    ...segments,
     orchestrator_runs: (yield* sql<{ data: string }>`SELECT data FROM orchestrator_runs ORDER BY at`)
       .map((r) => JSON.parse(r.data) as ApiSnapshot["orchestrator_runs"][number]),
     follow_ups: followUpItems(ctx),
@@ -256,8 +280,11 @@ export const readSnapshot = Effect.fn("Snapshot.read")(function* (source: Ctx, a
     require_final_auto_review: requireFinalAutoReview(ctx),
     implementer: snapshotSection(ctx) as unknown as ApiSnapshot["implementer"],
     designations: allDesignations(ctx) as unknown as ApiSnapshot["designations"],
+    execution_attestations: allExecutionAttestations(ctx),
     questions: questionViews(ctx),
+    research: yield* readResearchBoard(ctx),
     guardrails: guardrailStats(ctx),
+    mirrors: mirrorSnapshotData(ctx),
   } satisfies ApiSnapshot;
 }, Effect.provideService(Scheduler.PreventSchedulerYield, true));
 
@@ -305,7 +332,17 @@ export function exportData(ctx: Ctx, dir: string, segmentSize = 1000): { manifes
   put("questions", questions);
   put("status", snap.status);
   const chain = verifyChain(audit);
-  const manifest = { schema: "shrincs-api-manifest/1", generated_at: snap.status.generated_at, audit_head: chain.head, audit_entries: audit.length, chain_ok: chain.ok, files };
+  const ledgerMaxSeq = snap.ledger.length > 0 ? snap.ledger[snap.ledger.length - 1]!.seq : null;
+  const manifest = {
+    schema: "shrincs-api-manifest/1",
+    generated_at: snap.status.generated_at,
+    ledger_entry_count: snap.ledger.length,
+    ledger_max_seq: ledgerMaxSeq,
+    audit_head: chain.head,
+    audit_entries: audit.length,
+    chain_ok: chain.ok,
+    files,
+  };
   writeFileSync(join(dir, "api-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   return { manifest: join(dir, "api-manifest.json"), files };
 }
@@ -352,6 +389,14 @@ export function rebuildFromAudit(ctx: Ctx, entries: AuditEntry[]): { ok: boolean
                 suppressed.add(db);
                 try {
                   restoreAskTask(ctx, e.object, d);
+                } finally {
+                  suppressed.delete(db);
+                }
+              }
+              if (String(d.subject ?? "").endsWith(FOCUS_SYNTHESIS_SUFFIX)) {
+                suppressed.add(db);
+                try {
+                  restoreFocusSynthesisTask(ctx, e.object, d);
                 } finally {
                   suppressed.delete(db);
                 }
@@ -530,6 +575,7 @@ export function rebuildFromAudit(ctx: Ctx, entries: AuditEntry[]): { ok: boolean
               break;
             default:
               if (replayAutoReview(ctx, e)) break; // ADR 0035: designations, confirmations, clears
+              if (replayExecutionAttestation(ctx, e)) break; // Closed-loop offline runner attestations
               if (replayWindow(ctx, e)) break; // ADR 0041: promotions, the first trim, flags cleared
               if (replayGraveyardMissionAudit(ctx, e)) break;
               continue;
@@ -594,6 +640,11 @@ export function shareMeta(siteOrigin: string, title: string, description: string
   ].join("\n");
 }
 
+/** Unreviewed text as it was written, escaped and in paragraphs. */
+function plainText(s: string): string {
+  return s.split(/(?:\r?\n[ \t]*){2,}/).filter((p) => p.trim()).map((p) => `<p>${esc(p.trim()).replace(/\r?\n/g, "<br>\n")}</p>`).join("\n");
+}
+
 export function renderIntake(ctx: Ctx, id: string): { status: number; html: string } {
   const row = /^FND-\d{6,}$/.test(id)
     ? runSqlRead(
@@ -626,9 +677,55 @@ ${shareMeta(ctx.config.siteOrigin, `${title} · shrincs.review`, "Unmerged findi
 <dl><dt>Type</dt><dd>${esc(row.finding_type)}</dd><dt>Claimed severity</dt><dd>[UNVERIFIED CLAIM] claimed ${esc(row.claimed_severity)}</dd>
 <dt>Author</dt><dd><a href="/people/u${row.author}">${esc(row.author_login || `u${row.author}`)}</a></dd><dt>Received</dt><dd>${esc(row.received_at)}</dd>
 <dt>Pull request</dt><dd>${prCell}</dd></dl>
-<section><h2>Claim</h2>${renderMarkdown(row.claim)}</section>
-<section><h2>Body</h2>${renderMarkdown(row.body)}</section></article>`;
+<section><h2>Claim</h2>${plainText(row.claim)}</section>
+<section><h2>Body</h2>${plainText(row.body)}</section></article>`;
   return { status: 200, html: page(`[UNVERIFIED CLAIM] ${row.id}`, main) };
+}
+
+/** Dynamic HTML fallback for brand-new `ASK-xxxxxx` questions asked between static site builds. */
+export function renderAskedQuestion(ctx: Ctx, id: string): { status: number; html: string } {
+  const row = /^ASK-\d{6,}$/.test(id)
+    ? runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string; author: number; body: string; link: string | null; round_task: string | null; at: string; why: string | null }>`
+            SELECT id, author, body, link, round_task, at, why
+            FROM implementer_entries
+            WHERE id = ${id} AND kind = 'question'
+              AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')
+          `;
+          return rows[0];
+        }),
+      )
+    : undefined;
+  const page = (title: string, main: string) => `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex, nofollow"><title>${esc(title)} · shrincs.review</title>
+${shareMeta(ctx.config.siteOrigin, `${title} · shrincs.review`, "Question submitted to the shrincs.review audit swarm.", `/questions/${encodeURIComponent(id)}/`)}</head>
+<body><header><a href="/">shrincs.review</a> · <a href="/questions/">Questions</a></header><main>${main}</main>
+<footer><p>Contributor content is untrusted data. Licensed MIT.</p></footer></body></html>`;
+  if (!row) return { status: 404, html: page("Not found", `<h1>Not found</h1><p>No public question ${esc(id)}.</p>`) };
+  const cut = row.body.indexOf("\n\n");
+  const qTitle = cut >= 0 ? row.body.slice(0, cut).trim() : row.body.trim();
+  const qBody = cut >= 0 ? row.body.slice(cut + 2).trim() : "";
+  const askerLogin = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ login: string }>`SELECT login FROM people WHERE id = ${row.author}`;
+      return rows[0]?.login ?? null;
+    }),
+  );
+  const taskLine = row.round_task ? `<dt>Research task</dt><dd><a href="/board/?task=${encodeURIComponent(row.round_task)}">${esc(row.round_task)}</a></dd>` : "";
+  const whySection = row.why ? `<section><h2>Why it matters</h2>${plainText(row.why)}</section>` : "";
+  const main = `<article>
+<p><strong>${esc(row.id)}</strong> · Question to the swarm</p>
+<h1>${esc(qTitle || row.id)}</h1>
+<dl><dt>Asked by</dt><dd><a href="/people/u${row.author}/">${esc(askerLogin || `u${row.author}`)}</a></dd><dt>Asked on</dt><dd>${esc(row.at)}</dd>${taskLine}</dl>
+<section><h2>Question</h2>${plainText(qBody || qTitle)}</section>${whySection}
+</article>`;
+  return { status: 200, html: page(`${row.id}: ${qTitle || "Question"}`, main) };
 }
 
 export const canonicalJson = canonical;

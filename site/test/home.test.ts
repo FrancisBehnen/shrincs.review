@@ -1,8 +1,7 @@
 // The homepage's numbers, sentences, links and lists (site/src/lib/home.ts). The guide its read line points at
 // (/results.txt) is checked in results-txt.test.ts, which loads the fixture records.
 import { describe, expect, it } from "vitest";
-import type { TaskState } from "@shrincs/checker";
-import { boardColumns, crossChecksDone } from "../src/lib/board.ts";
+import { boardTotals, crossChecksDone } from "../src/lib/board.ts";
 import { AREAS, HOME_NOTICES_MAX, RESULTS_LINKS, RUN_LINKS, areaName, atlasLink, currentNotices, homeNotices, homeResults, num, resultsLead, roundEndLabel, runTime, statusRun, titleParts, type AcceptedFinding } from "../src/lib/home.ts";
 
 describe("homeResults", () => {
@@ -20,17 +19,18 @@ describe("homeResults", () => {
     expect(r.held).toBe(7);
   });
 
-  it("splits the total into SHRINCS itself (spec, consensus, node) and other software, and by area", () => {
+  it("splits the total into spec & proofs, Bitcoin Core / SHRINCSNET, and other software, and by area", () => {
     const r = homeResults([f("core-protocol", "low"), f("core-consensus", null), f("core-node", "high"), f("auxiliary-apps", "medium"), f("auxiliary-apps", "low")], 0);
     expect(r.byArea).toEqual({ "core-protocol": 1, "core-consensus": 1, "core-node": 1, "auxiliary-apps": 2 });
-    expect(r.shrincsItself).toBe(3);
+    expect(r.specAndProofs).toBe(1);
+    expect(r.bitcoinCoreShrincsnet).toBe(2);
     expect(r.otherSoftware).toBe(2);
-    expect(r.shrincsItself + r.otherSoftware).toBe(r.accepted);
+    expect(r.specAndProofs + r.bitcoinCoreShrincsnet + r.otherSoftware).toBe(r.accepted);
     expect(Object.values(r.byArea).reduce((a, b) => a + b, 0)).toBe(r.accepted);
   });
 
   it("counts nothing when nothing is accepted", () => {
-    expect(homeResults([], 0)).toMatchObject({ accepted: 0, shrincsItself: 0, otherSoftware: 0, seriousInSpecAndConsensus: 0, mediumInSpecAndConsensus: 0 });
+    expect(homeResults([], 0)).toMatchObject({ accepted: 0, specAndProofs: 0, bitcoinCoreShrincsnet: 0, otherSoftware: 0, seriousInSpecAndConsensus: 0, mediumInSpecAndConsensus: 0 });
   });
 });
 
@@ -64,7 +64,8 @@ describe("where the results lead", () => {
     expect(RESULTS_LINKS).toEqual({
       serious: "/atlas/?area=core-protocol,core-consensus&sev=critical,high&status=accepted",
       medium: "/atlas/?area=core-protocol,core-consensus&sev=medium&status=accepted",
-      shrincsItself: "/atlas/?area=core-protocol,core-consensus,core-node&status=accepted",
+      specAndProofs: "/atlas/?area=core-protocol&status=accepted",
+      bitcoinCoreShrincsnet: "/atlas/?area=core-consensus,core-node&status=accepted",
       otherSoftware: "/atlas/?area=auxiliary-apps&status=accepted",
       // The Atlas shows held checks by area and topic. The Graveyard's tally shows their total, but /graveyard/ is
       // tens of megabytes, too heavy to open from the homepage.
@@ -83,28 +84,27 @@ describe("where the results lead", () => {
 });
 
 describe("statusRun", () => {
-  const task = (state: TaskState) => ({ state });
   const lease = (state: string) => ({ state });
+  const row = (fulfilled: number) => ({ slots: 5, active: 0, fulfilled });
 
-  it("counts contributors, the tasks done, and the leases active now", () => {
+  it("counts contributors, the agent actions, and the leases active now", () => {
     const run = statusRun({
       people: [1, 2, 3],
-      tasks: [task("done"), task("open"), task("done"), task("awaiting-outcome"), task("full"), task("retired")],
+      fulfilled: 7,
       leases: [lease("active"), lease("active"), lease("active"), lease("fulfilled"), lease("released"), lease("expired"), lease("revoked")],
       crossChecks: 0,
     });
-    expect(run).toEqual({ contributors: 3, tasksDone: 2, inProgress: 3 });
+    expect(run).toEqual({ contributors: 3, actions: 7, inProgress: 3 });
   });
 
-  it("counts the tasks done as the task board's Done column does, not the work handed in but not merged", () => {
-    // Work handed in for every slot but not merged yet is "awaiting-outcome", not done.
-    const tasks = [task("done"), task("awaiting-outcome"), task("done"), task("open"), task("done")];
-    const run = statusRun({ people: [], tasks, leases: [], crossChecks: 0 });
-    expect(run.tasksDone).toBe(3);
-    expect(run.tasksDone).toBe(boardColumns(tasks).find((c) => c.state === "done")!.total);
+  it("counts as agent actions every lease whose work was handed in, the board's \"fulfilled\" (owner, 2026-12-16)", () => {
+    // Handed in but not merged still counts: the owner asked for "all leases where something was submitted".
+    const rows = [row(5), row(3), row(0)];
+    const run = statusRun({ people: [], fulfilled: boardTotals(rows).fulfilled, leases: [], crossChecks: 0 });
+    expect(run.actions).toBe(8);
   });
 
-  it("adds the cross-checks of the misalignment hunt, which no task holds (owner, 2026-12-15)", () => {
+  it("adds the graveyard records re-checked in the misalignment hunt, which no task holds", () => {
     const ledger = [
       { seq: 1, event: "graveyard-mission-check" },
       { seq: 2, event: "graveyard-mission-check" },
@@ -112,20 +112,20 @@ describe("statusRun", () => {
       { seq: 4, event: "graveyard-mission-check" },
       { seq: 5, event: "reversal", reverses: 4 },
     ];
-    // Three checks, one taken back by the ledger.
+    // Three re-checks, one taken back by the ledger.
     expect(crossChecksDone(ledger)).toBe(2);
     expect(crossChecksDone([])).toBe(0);
-    const run = statusRun({ people: [], tasks: [task("done"), task("open")], leases: [], crossChecks: crossChecksDone(ledger) });
-    expect(run.tasksDone).toBe(3);
+    const run = statusRun({ people: [], fulfilled: 40, leases: [], crossChecks: crossChecksDone(ledger) });
+    expect(run.actions).toBe(42);
   });
 
   it("counts nothing when there is nothing", () => {
-    expect(statusRun({ people: [], tasks: [], leases: [], crossChecks: 0 })).toEqual({ contributors: 0, tasksDone: 0, inProgress: 0 });
+    expect(statusRun({ people: [], fulfilled: 0, leases: [], crossChecks: 0 })).toEqual({ contributors: 0, actions: 0, inProgress: 0 });
   });
 
   it("links each number to the page that shows the same number", () => {
-    // The tasks done open the board at its "agent tasks done" line, which gives the same sum and its parts.
-    expect(RUN_LINKS).toEqual({ contributors: "/people/", tasksDone: "/board/#work-done", inProgress: "/status/live/" });
+    // The agent actions open the board at its "agent actions" line, which gives the same sum and its parts.
+    expect(RUN_LINKS).toEqual({ contributors: "/people/", actions: "/board/#work-done", inProgress: "/status/live/" });
   });
 
   it("gives the time as hours and minutes in UTC, with the full instant for the time element", () => {

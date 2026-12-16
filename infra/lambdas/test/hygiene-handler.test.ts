@@ -13,7 +13,7 @@ import { normalize, routesFor, sideRoutesFor } from "../webhook-ingest/core.ts";
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const FORM = "## Record\n\n```\ntask: TASK-000001\nlease: 7\nfinding: FND-000010\nreview: none\nsubject: none\n```\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
 const MSG = "FND-000010 sec: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
-const FINDING = "---\nid: FND-000010\ntitle: A short claim\nclaim: The bound is loose.\nfinding_type: sec\nclaimed_severity: low\n---\nDetails.\n";
+const FINDING = "---\nid: FND-000010\ntitle: A short claim\nclaim: The bound is loose.\nfinding_type: sec\nclaimed_severity: low\npins:\n  - {pin: PIN-R4-bip, path: SHRINCS.md}\n---\nDetails.\n";
 
 function fake(over: { pr?: Partial<PrDetails>; api?: Partial<TaskApiPort>; gh?: Partial<GithubPort> } = {}) {
   const calls: { checks: unknown[]; labels: unknown[]; closed: [number, string][]; events: Record<string, unknown>[] } = { checks: [], labels: [], closed: [], events: [] };
@@ -203,7 +203,7 @@ describe("hygiene handler", () => {
     const { deps, calls } = fake({ api: { verifyLease: down, person: down, postEvent: down } });
     const r = await handleHygiene(ev(), deps);
     expect(calls.closed).toEqual([]);
-    expect(calls.labels[0]).toMatchObject({ add: ["hygiene:lease-unverified"] });
+    expect(calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified", "hygiene:author-unverified"]) });
     expect(r.intake).toEqual([]);
   });
   it("fails a blank-body PR with no-form and leaves it open for the author to fill in (REQ-721, issue 1181)", async () => {
@@ -810,7 +810,8 @@ describe("hygiene fetches author-held ID reservations on proposal PRs (issue #36
     });
     await handleHygiene(ev(), outage.deps);
     expect(outage.calls.closed).toEqual([]);
-    expect(outage.calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
+    expect(outage.calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:author-unverified"]) });
+    expect(outage.calls.labels[0]).not.toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
   });
 });
 

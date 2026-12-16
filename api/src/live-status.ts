@@ -10,7 +10,7 @@ import type { Ctx } from "./context.ts";
 import { mode, pauses } from "./controls.ts";
 import type { Db } from "./db.ts";
 import { readQueue } from "./internal.ts";
-import { stuckState, type LeaseRow } from "./leases.ts";
+import { effectiveLastHeartbeatAt, stuckState, type LeaseRow } from "./leases.ts";
 import { queuePolicy } from "./questions.ts";
 import { releaseVersion } from "./release.ts";
 import { protocolInfo } from "./snapshot.ts";
@@ -25,6 +25,7 @@ const MICRO_USD = 1_000_000;
 const BUCKET_MS = 5 * MIN;
 const BUCKET_COUNT = 12;
 const STALLED_DISPATCH_MS = 10 * MIN;
+const STALLED_QUEUE_MS = 10 * MIN;
 const AGING_INTAKE_MS = 30 * MIN;
 const EXPIRING_SOON_MS = 20 * MIN;
 
@@ -140,6 +141,7 @@ export interface LiveStatus {
       failed: number;
       backlog: number;
       max_in_flight: number;
+      oldest_queued_age_minutes: number | null;
     };
     question_reviews: {
       pending: number;
@@ -584,13 +586,6 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
   const arLimits = ctx.autoReview?.limits ?? AUTO_REVIEW_LIMITS;
   const arEnabled = !!ctx.autoReview;
 
-  const components: LiveStatus["service"]["components"] = [
-    { name: "task-api", state: m === "normal" ? "ok" : m === "paused" ? "paused" : "degraded" },
-    { name: "leasing", state: m === "paused" ? "paused" : m === "degraded-no-leases" ? "degraded" : "ok" },
-    { name: "content-sync", state: syncFailed ? "degraded" : "ok" },
-    { name: "auto-review", state: arEnabled ? "ok" : "paused" },
-  ];
-
   // ---- Rolling throughput windows + 12 x 5-minute buckets --------------------------------------------------
   const windows = { "5m": emptyWindow(), "15m": emptyWindow(), "1h": emptyWindow(), "24h": emptyWindow() };
   const start60Ms = nowMs - BUCKET_COUNT * BUCKET_MS;
@@ -741,6 +736,8 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
     (yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_state GROUP BY state`)
       .map((r) => [r.state, r.n]),
   );
+  const [oldestQueuedArRow] = yield* sql<{ oldest: string | null }>`SELECT MIN(updated_at) AS oldest FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'queued'`;
+  const oldestQueuedArAgeMinutes = oldestQueuedArRow?.oldest ? ageMinutes(nowMs, oldestQueuedArRow.oldest) : null;
   const qPol = queuePolicy(ctx);
 
   // ---- Stuck & Needs Triage Detectors ----------------------------------------------------------------------
@@ -779,10 +776,12 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
   }
 
   // 2) Stale, stuck, overdue, or soon-expiring active leases
-  const activeLeaseRows = yield* sql<LeaseRow & { holder_login: string | null; has_sub: number }>`SELECT l.*, p.login AS holder_login,
-       EXISTS(SELECT 1 FROM submissions s WHERE s.lease = l.id) AS has_sub
+  const activeLeaseRows = yield* sql<LeaseRow & { holder_login: string | null; has_sub: number; outage_grace_at: string | null }>`SELECT l.*, p.login AS holder_login,
+       EXISTS(SELECT 1 FROM submissions s WHERE s.lease = l.id) AS has_sub,
+       m.value AS outage_grace_at
      FROM leases l
      LEFT JOIN people p ON p.id = l.holder
+     LEFT JOIN meta m ON m.key = 'outage_grace:' || l.id
      WHERE l.state = 'active'`;
   const hbStaleMs = 2 * ctx.policy.leases.heartbeat_interval_minutes * MIN;
   let overdueLeasesCount = 0;
@@ -790,7 +789,7 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
   for (const l of activeLeaseRows) {
     const dueIso = l.expires_at < l.hard_deadline ? l.expires_at : l.hard_deadline;
     const dueMs = Date.parse(dueIso);
-    const hbMs = Date.parse(l.last_heartbeat_at);
+    const hbMs = Date.parse(effectiveLastHeartbeatAt(l.last_heartbeat_at, l.outage_grace_at, now));
     const hbAgeMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : 0;
     const st = stuckState(ctx, l, now);
     let reason: StaleLeaseReason | null = null;
@@ -961,6 +960,22 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
     openReportsCount > 0,
   ].filter(Boolean).length;
 
+  // Auto-review is degraded only on observed worker trouble: failed jobs, stalled dispatched jobs, or a queued job
+  // that has waited past the stall window. Open failing PRs and aging intake are contributor/workflow queues with
+  // no gate or merge-queue heartbeat in this database, so they do not imply a platform component is down.
+  const autoReviewQueueStalled = oldestQueuedArAgeMinutes !== null && oldestQueuedArAgeMinutes >= STALLED_QUEUE_MS / MIN;
+  const autoReviewState: LiveStatus["service"]["components"][number]["state"] = !arEnabled
+    ? "paused"
+    : failedArCount + stalledDispatchedCount > 0 || autoReviewQueueStalled
+      ? "degraded"
+      : "ok";
+  const components: LiveStatus["service"]["components"] = [
+    { name: "task-api", state: m === "normal" ? "ok" : m === "paused" ? "paused" : "degraded" },
+    { name: "leasing", state: m === "paused" ? "paused" : m === "degraded-no-leases" ? "degraded" : "ok" },
+    { name: "content-sync", state: syncFailed ? "degraded" : "ok" },
+    { name: "auto-review", state: autoReviewState },
+  ];
+
   // ---- Recent live audit feed ------------------------------------------------------------------------------
   const rawEvents = yield* sql<{ seq: number; at: string; actor: string; op: string; object: string; new_state: string | null }>`SELECT seq, at, actor, op, object, new_state FROM audit ORDER BY seq DESC LIMIT 20`;
   const personIds = [...new Set(
@@ -1058,6 +1073,7 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
         failed: failedArCount,
         backlog: arStateCounts.get("backlog") ?? 0,
         max_in_flight: ctx.autoReview?.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT,
+        oldest_queued_age_minutes: oldestQueuedArAgeMinutes,
       },
       question_reviews: {
         pending: pendingQuestionsCount,

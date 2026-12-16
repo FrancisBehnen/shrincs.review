@@ -1,10 +1,12 @@
 // Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 import { applyResult } from "./autoreview.ts";
+import { recordExecutionAttestation } from "./attestations.ts";
+import { recordMirrorFeedback, recordMirrorPublished } from "./mirror-feedback.ts";
 import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
-import { readLedgerEntries } from "./ledger-reads.ts";
+import { readLedgerEntries, readLedgerWatermark } from "./ledger-reads.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { appendAudit } from "./audit.ts";
@@ -14,7 +16,7 @@ import { tx } from "./db.ts";
 import { releaseOnClose } from "./internal.ts";
 import { inGrace, leasePublic, leaseRow, linkSubmission, voidForeignSubmissions, type LeaseRow } from "./leases.ts";
 import { standing } from "./onboarding.ts";
-import { effectiveTier, isBadge, isMaintainer, limits, personRow, publicImplementer, refreshTier, requirePerson, syncException, throughput, tierException } from "./people.ts";
+import { effectiveTier, isBadge, isMaintainer, limits, limitsKey, onProbation, personRow, publicImplementer, refreshTier, requirePerson, syncException, throughput, tierException } from "./people.ts";
 import { closedAsDecided, importRepo, recordReviewHistory, retiredAsAnswered, settleAnswered } from "./tasks.ts";
 import { reviewQuestions } from "./questions.ts";
 import { offerFor, operatorAudit, operatorAuditEntries, pendingRoster, reservations, reserve, verifyFixed } from "./implementers.ts";
@@ -108,14 +110,15 @@ export function me(ctx: Ctx, person: number, requestId = "system"): Record<strin
       };
     }),
   );
+  const prob = onProbation(ctx, p);
   return {
     id: p.id,
     login: p.login,
     ...standing(ctx, p),
     effective_tier: effectiveTier(ctx, p),
     tier_inputs: parseJson(p.tier_inputs, {}),
-    probation: p.probation_started !== null,
-    limits: limits(ctx, p),
+    probation: prob,
+    limits: limits(ctx, p, { onProbation: prob }),
     counters,
     cooldown_until: p.cooldown_until,
     badge: isBadge(ctx, p.id),
@@ -202,7 +205,16 @@ export function reverseLedger(ctx: Ctx, seq: number, actor: string, requestId: s
 /** Reversals are signed entries and contribute to the same balance. */
 export const readMyLedger = Effect.fn("Ledger.mine")(function* (ctx: Ctx, person: number) {
   const entries = yield* readLedgerEntries({ person });
-  return { entries, total_centipoints: entries.reduce((s, e) => s + e.centipoints, 0), holds: [], policy_version: ctx.policy.points.version };
+  const watermark = yield* readLedgerWatermark();
+  return {
+    generated_at: iso(ctx.now()),
+    ledger_entry_count: watermark.ledger_entry_count,
+    ledger_max_seq: watermark.ledger_max_seq,
+    entries,
+    total_centipoints: entries.reduce((s, e) => s + e.centipoints, 0),
+    holds: [],
+    policy_version: ctx.policy.points.version,
+  };
 });
 
 export function myLedger(ctx: Ctx, person: number): Record<string, unknown> {
@@ -914,6 +926,8 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     }
     case "auto-review.result":
       return applyResult(ctx, ev, requestId);
+    case "execution.attested":
+      return recordExecutionAttestation(ctx, ev, requestId);
     case "question.needs-expert": {
       const object = String(ev.object);
       runSqlSync(
@@ -942,16 +956,26 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
       });
       return { recorded: true };
     }
+    case "mirror.published":
+      return recordMirrorPublished(ctx, ev, requestId);
+    case "mirror.feedback":
+      return recordMirrorFeedback(ctx, ev, requestId);
     default:
       throw new ApiError("invalid-input", `unknown event type ${String(type)}`);
   }
 }
 
-/** Per-person runner job quota: the host default, raised (never lowered) by a throughput profile (ADR 0020). */
+/**
+ * Per-person runner job quota: the host default, raised (never lowered) by an active throughput profile or an explicit
+ * tier_rates job quota (T4/T5/M). Tiers with no tier_rates entry keep the host default.
+ */
 function jobQuota(ctx: Ctx, person: number): number {
   const p = personRow(ctx, person);
   const th = p ? throughput(ctx, p) : null;
-  return th?.profile ? Math.max(ctx.config.jobQuotaPerDay, th.limits.job_quota_per_day ?? 0) : ctx.config.jobQuotaPerDay;
+  if (!p || !th) return ctx.config.jobQuotaPerDay;
+  const tierRates = (ctx.policy.tiers as { tier_rates?: Record<string, { job_quota_per_day?: unknown }> }).tier_rates;
+  const hasTierQuota = typeof tierRates?.[limitsKey(ctx, p)]?.job_quota_per_day === "number";
+  return th.profile || hasTierQuota ? Math.max(ctx.config.jobQuotaPerDay, th.limits.job_quota_per_day ?? 0) : ctx.config.jobQuotaPerDay;
 }
 
 export function consumeQuota(ctx: Ctx, body: Record<string, unknown>, requestId: string): QuotaResult {

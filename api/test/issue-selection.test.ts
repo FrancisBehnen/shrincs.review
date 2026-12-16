@@ -133,10 +133,10 @@ describe("1. Shipped policy contract (leases-7, dispatch-13, throughput-8)", () 
       max_per_person_per_hour: 15,
     });
 
-    expect(real.dispatch.version).toBe("dispatch-14");
+    expect(real.dispatch.version).toBe("dispatch-15");
     expect((real.dispatch as Record<string, unknown>).allow_backlog_claim).toBe(true);
     expect((real.dispatch as Record<string, unknown>).question_pick_delay_minutes).toBe(120);
-    expect((real.dispatch.review_debt as { applies_to_tiers: string[] }).applies_to_tiers).toEqual(["T1", "T2", "T3"]);
+    expect((real.dispatch.review_debt as { applies_to_tiers: string[] }).applies_to_tiers).toEqual(["T1", "T2", "T3", "T4", "T5"]);
 
     expect(real.throughput?.version).toBe("throughput-8");
     expect((real.throughput as any)?.auto_climb?.rungs.map((r: any) => r.profile)).toEqual([
@@ -618,6 +618,41 @@ describe("5. Open Tasks Map, Anti-Herd Search, Part 8 Envelopes, MCP Discovery &
     });
     // Invalid return_to was sanitized to null, falling back to standard 200 JSON reply instead of redirecting off-origin!
     expect(evilCb.status).toBe(200);
+  });
+
+  it("reports global dispatcher-only review counts on the task map without adding them to claimable totals (#38953)", async () => {
+    const env = makeEnv({ policy: shippedSelectionPolicy({ questionDelayMin: 0 }) });
+    run(env.ctx.db, `DELETE FROM tasks WHERE id != 'unsolicited-finding'`);
+    seedOpenTask(env, "TASK-094001", { kind: "lead-research", slots: 1 });
+    seedOpenTask(env, "TASK-094002", { kind: "statement-check", slots: 2 });
+    seedOpenTask(env, "TASK-094003", { kind: "finding-review", slots: 1 });
+    seedOpenTask(env, "TASK-094004", { kind: "object-review", slots: 2 });
+    const now = iso(env.clock.now());
+    const insertLease = (id: string, task: string, kind: string, state: string) => run(
+      env.ctx.db,
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES (?, ?, 1, 501, ?, '{}', ?, ?, '2099-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z', ?, ?)`,
+      id, task, kind, now, now, state, now,
+    );
+    insertLease("LSE-094002", "TASK-094002", "statement-check", "active");
+    insertLease("LSE-094003", "TASK-094003", "finding-review", "active");
+    insertLease("LSE-094004", "TASK-094004", "object-review", "fulfilled");
+
+    const res = await env.req("GET", "/api/v1/tasks/map");
+    expect(res.status).toBe(200);
+    const mapBody = (await res.json()) as any;
+    expect(mapBody.totals.available).toBe(1);
+    expect(mapBody.review_counts).toEqual({
+      generated_at: mapBody.generated_at,
+      global: true,
+      dispatcher_only: true,
+      kinds: {
+        "finding-review": { open_tasks: 0, unfilled_slots: 0 },
+        "object-review": { open_tasks: 1, unfilled_slots: 1 },
+        "statement-check": { open_tasks: 1, unfilled_slots: 1 },
+      },
+    });
+    expect(JSON.stringify(mapBody.review_counts)).not.toMatch(/TASK-|subject|LSE-/);
   });
 
   it("hides semantic duplicates of already-answered strict tasks from map and search matching checkTaskClaimability (#37935)", async () => {

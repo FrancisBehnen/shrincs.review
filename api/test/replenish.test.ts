@@ -3,13 +3,14 @@
 // holder sends questions through POST /api/v1/questions with the lease attached; duplicates are refused and unpaid;
 // the batch is paid once. All IDs here are synthetic; no real person's name or ID appears in this file.
 import { describe, expect, it } from "vitest";
-import { loadPolicy, loadRepo, replenishPolicy, type CommonFrontMatter, type GraveyardFrontMatter, type Policy, type RecordFile, type RepoContent } from "@shrincs/checker";
+import { computeInputsMerkleRoot, loadPolicy, loadRepo, recordContentSha256, replenishPolicy, type CommonFrontMatter, type GraveyardFrontMatter, type Policy, type RecordFile, type RepoContent } from "@shrincs/checker";
 import { allAudit } from "../src/audit.ts";
 import { defaultConfig, makeCtx } from "../src/context.ts";
 import { all, get, openDb } from "../src/db.ts";
-import { DIGEST_SUFFIX, QUESTION_BATCH_EVENT, SOURCING_SUFFIX, issuableQuestions, rankedAreas, replenish, replenishDigests } from "../src/replenish.ts";
+import { duplicateWithheld } from "../src/leases.ts";
+import { DIGEST_CHANGED, DIGEST_SUFFIX, QUESTION_BATCH_EVENT, SOURCING_SUFFIX, issuableQuestions, rankedAreas, replenish, replenishDigests } from "../src/replenish.ts";
 import { rebuildFromAudit } from "../src/snapshot.ts";
-import { importRepo, liveState, taskPublic, taskRow, type TaskRow } from "../src/tasks.ts";
+import { DIGEST_IMPORTED, importRepo, liveState, taskPublic, taskRow, type TaskRow } from "../src/tasks.ts";
 import { AGENT, FIXTURE, MIN, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
 
 const profile = { capability: { tracks: ["cryptography", "engineering", "general"], tools: ["python"] } };
@@ -433,6 +434,26 @@ describe("working a sourcing lease", () => {
     expect(sourcing(env, "base_state = 'open'").map((r) => [areaOf(r), r.subject_round])).toEqual([["SPC-a", 2]]);
   });
 
+  it("recycle_productive_areas does not reopen a part exhausted with zero questions through a low-water fallback", async () => {
+    const env = makeEnv({ policy: policyOn({ max_open_sourcing_tasks: 1, area_pool: 1, recycle_productive_areas: true }) });
+    setup(env, ["a"]);
+    run(env);
+    const task = sourcing(env)[0]!;
+    for (const [id, reason] of [[A, "already-reported"], [B, "out-of-scope"]] as const) {
+      const t = await contributor(env, id);
+      const p = await next(env, t);
+      expect(p.task.id).toBe(task.id);
+      expect((await env.req("POST", `/api/v1/leases/${p.lease.id}/release`, { token: t, body: { reason } })).status).toBe(200);
+    }
+    const r = run(env);
+    expect(r.closed).toEqual([task.id]);
+    expect(r.pool).toBeLessThan(3);
+    expect(r.opened).toEqual([]);
+    expect(sourcing(env, "base_state = 'open'")).toEqual([]);
+    expect(run(env).opened).toEqual([]);
+    expect(sourcing(env)).toHaveLength(1);
+  });
+
   it("a task that two people release with nothing to ask is closed and its part is not chosen again", async () => {
     const env = makeEnv({ policy: policyOn({ max_open_sourcing_tasks: 1, area_pool: 1 }) });
     setup(env, ["a", "b"]);
@@ -558,6 +579,262 @@ describe("Knowledge Atlas parity with live designations & promoted misalignments
     };
   }
 
+  function digestEnv() {
+    const pol = structuredClone(POLICY);
+    Object.assign(pol.strata!.synthesis, {
+      auto_dispatch_digests: true, min_records_per_digest: 2, target_records_per_digest: 2, max_open_digest_tasks: 2,
+    });
+    const env = makeEnv({ policy: pol });
+    const repo = structuredClone(loadRepo(FIXTURE));
+    repo.nodes.push(node("state"));
+    repo.findings = [];
+    repo.graveyard = [grvRecord("GRV-000921", "SPC-state"), grvRecord("GRV-000922", "SPC-state")];
+    importRepo(env.ctx, "digest-seed", "system:import", repo);
+    const first = replenishDigests(env.ctx, "digest-start").opened[0]!;
+    return { env, repo, first: taskRow(env.ctx, first)! };
+  }
+
+  function changeMember(env: TestEnv, repo: RepoContent) {
+    const changed = structuredClone(repo);
+    changed.graveyard[0]!.body += " Updated evidence.";
+    importRepo(env.ctx, "change-member", "system:import", changed);
+    return changed;
+  }
+
+  it.each(["expiry", "cancellation"])("protects a digest reservation through drift until %s", (end) => {
+    const { env, repo, first } = digestEnv();
+    const now = env.clock.now();
+    env.ctx.db.prepare(`INSERT INTO lease_reservations (id, task, holder, created_at, expires_at)
+      VALUES ('reservation', ?, ?, ?, ?)`).run(first.id, A, now.toISOString(), new Date(+now + 3 * MIN).toISOString());
+    changeMember(env, repo);
+    env.clock.advance(3 * MIN - 1);
+    expect(replenishDigests(env.ctx, "reserved")).toEqual({ opened: [], closed: [] });
+    env.ctx.policy.strata!.synthesis.auto_dispatch_digests = false;
+    expect(replenishDigests(env.ctx, "reserved-off")).toEqual({ opened: [], closed: [] });
+    env.ctx.policy.strata!.synthesis.auto_dispatch_digests = true;
+    if (end === "expiry") env.clock.advance(1); // expires_at equals now, even before the expiration sweep
+    else env.ctx.db.prepare("UPDATE lease_reservations SET state = 'cancelled' WHERE task = ?").run(first.id);
+    const renewed = replenishDigests(env.ctx, "available");
+    expect(renewed.closed).toEqual([first.id]);
+    expect(renewed.opened).toHaveLength(1);
+    expect(taskRow(env.ctx, renewed.opened[0]!)).toMatchObject({ subject: first.subject, subject_round: 2 });
+    expect(replenishDigests(env.ctx, "retry")).toEqual({ opened: [], closed: [] });
+  });
+
+  async function submittedDigest() {
+    const { env, repo, first } = digestEnv();
+    const token = await contributor(env, A);
+    const packet = await j(await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: first.id } }));
+    const lease = packet.lease.id as string;
+    const pr = 801;
+    const submitted = await env.req("POST", `/api/v1/leases/${lease}/submissions`, { token, body: { pr, claim: "digest", evidence: "e", closing: true } });
+    expect(submitted.status).toBe(200);
+    expect(get(env.ctx.db, "SELECT state FROM leases WHERE id = ?", lease)).toMatchObject({ state: "fulfilled" });
+    const changed = changeMember(env, repo);
+    expect(replenishDigests(env.ctx, "awaiting-webhook")).toEqual({ opened: [], closed: [] });
+    expect((await env.internal("/internal/events", { type: "pr.opened", pr, author: A, lease })).status).toBe(200);
+    expect(replenishDigests(env.ctx, "under-review")).toEqual({ opened: [], closed: [] });
+    return { env, repo, first, changed, pr, lease };
+  }
+
+  it("respects a task pause when the pending answer closes unmerged, then renews on resume", async () => {
+    const { env, first, pr } = await submittedDigest();
+    const m = await env.browserSignIn(1, "maint");
+    const headers = { cookie: m.cookie, origin: "https://shrincs.review", "x-csrf-token": m.csrf };
+    const scope = `task:${first.id}`;
+    expect((await env.req("POST", "/api/v1/admin/control", { headers, body: { action: "pause", scope, reason: "Checking input changes" } })).status).toBe(200);
+    expect(taskRow(env.ctx, first.id)?.base_state).toBe("paused");
+    expect((await env.internal("/internal/events", { type: "pr.closed", pr })).status).toBe(200);
+    expect(replenishDigests(env.ctx, "paused")).toEqual({ opened: [], closed: [] });
+    // Paused digests still reserve their member records and occupy a slot against max_open_digest_tasks.
+    const withMore = structuredClone(env.ctx.repo!);
+    for (const id of ["GRV-000931", "GRV-000932", "GRV-000933", "GRV-000934"]) withMore.graveyard.push(grvRecord(id, "SPC-state"));
+    importRepo(env.ctx, "more-while-paused", "system:import", withMore);
+    const partial = replenishDigests(env.ctx, "paused-slot-cap");
+    expect(partial.closed).toEqual([]);
+    expect(partial.opened).toHaveLength(1);
+    expect(taskRow(env.ctx, partial.opened[0]!)?.subject).not.toBe(first.subject);
+    expect(taskRow(env.ctx, partial.opened[0]!)?.scope).not.toContain("GRV-000921");
+    expect(replenishDigests(env.ctx, "paused-cap-full")).toEqual({ opened: [], closed: [] });
+    expect((await env.req("POST", "/api/v1/admin/control", { headers, body: { action: "resume", scope, reason: "Inputs reviewed" } })).status).toBe(200);
+    expect(taskRow(env.ctx, first.id)?.base_state).toBe("open");
+    const renewed = replenishDigests(env.ctx, "resumed");
+    expect(renewed.closed).toEqual([first.id]);
+    expect(renewed.opened).toHaveLength(1);
+    expect(taskRow(env.ctx, renewed.opened[0]!)).toMatchObject({ subject: first.subject, subject_round: 2 });
+  });
+
+  it("keeps submitted work through webhook and import lag, then refreshes changed members exactly once", async () => {
+    const { env, repo, first, changed, pr, lease } = await submittedDigest();
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr })).status).toBe(200);
+    expect(taskRow(env.ctx, first.id)?.base_state).toBe("done");
+    expect(replenishDigests(env.ctx, "awaiting-import")).toEqual({ opened: [], closed: [] });
+    // A stale import before the merged commit lands writes task.answered with empty answers; keep the records reserved.
+    importRepo(env.ctx, "stale-import-after-merge", "system:import", structuredClone(changed));
+    expect(replenishDigests(env.ctx, "still-awaiting-digest-file")).toEqual({ opened: [], closed: [] });
+
+    const id = first.subject!.slice(0, -DIGEST_SUFFIX.length);
+    const records = repo.graveyard.map((r) => ({ id: r.data.id, sha256: recordContentSha256(r), state: "accepted" }));
+    const published = structuredClone(changed);
+    published.nodes.push({ ...node("state", {
+      id, type: "web-digest", task: first.id, lease, stratum: "core-protocol", targets: ["SPC-state"], themes: ["state"],
+      records, inputs_merkle_root: computeInputsMerkleRoot(records),
+    }), path: `web/digests/${id}.md` });
+    importRepo(env.ctx, "published", "system:import", published);
+    const refreshed = replenishDigests(env.ctx, "refresh");
+    expect(refreshed.opened).toHaveLength(1);
+    const second = taskRow(env.ctx, refreshed.opened[0]!)!;
+    expect(second).toMatchObject({ subject: first.subject, subject_round: 2 });
+    importRepo(env.ctx, "reimport", "system:import", structuredClone(published));
+    expect(taskRow(env.ctx, second.id)?.base_state).toBe("open");
+    expect(replenishDigests(env.ctx, "retry")).toEqual({ opened: [], closed: [] });
+
+    // A gate-linked PR also reserves the assignment after the holder releases without linking a submission.
+    const nextToken = await contributor(env, B);
+    const nextPacket = await j(await env.req("POST", "/api/v1/leases/claim", { token: nextToken, body: { agent: AGENT, task: second.id } }));
+    const nextLease = nextPacket.lease.id as string;
+    expect((await env.internal("/internal/events", { type: "pr.opened", pr: 802, author: B, lease: nextLease })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${nextLease}/release`, { token: nextToken, body: { reason: "submitted" } })).status).toBe(200);
+    const changedAgain = changeMember(env, published);
+    expect(replenishDigests(env.ctx, "gate-linked")).toEqual({ opened: [], closed: [] });
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr: 802 })).status).toBe(200);
+    importRepo(env.ctx, "stale-import-after-refresh-merge", "system:import", structuredClone(changedAgain));
+    expect(replenishDigests(env.ctx, "still-awaiting-updated-digest")).toEqual({ opened: [], closed: [] });
+    const nextRecords = changed.graveyard.map((r) => ({ id: r.data.id, sha256: recordContentSha256(r), state: "accepted" }));
+    const updated = structuredClone(changedAgain);
+    Object.assign(updated.nodes.find((n) => n.data.id === id)!.data, {
+      lease: nextLease, task: second.id, records: nextRecords, inputs_merkle_root: computeInputsMerkleRoot(nextRecords),
+    });
+    importRepo(env.ctx, "updated-digest", "system:import", updated);
+    const nextRound = replenishDigests(env.ctx, "refresh-again");
+    expect(nextRound.opened).toHaveLength(1);
+    const third = nextRound.opened[0]!;
+    expect(taskRow(env.ctx, third)).toMatchObject({ title: second.title, subject: first.subject, subject_round: 3 });
+    importRepo(env.ctx, "reimport-updated-digest", "system:import", structuredClone(updated));
+    expect(taskRow(env.ctx, third)?.base_state).toBe("open");
+    expect(replenishDigests(env.ctx, "retry-again")).toEqual({ opened: [], closed: [] });
+    const finalToken = await contributor(env, C);
+    expect((await env.req("POST", "/api/v1/leases/claim", { token: finalToken, body: { agent: AGENT, task: third } })).status).toBe(200);
+  });
+
+  function withDigest(base: RepoContent, subject: string, extra: Record<string, unknown>) {
+    const id = subject.slice(0, -DIGEST_SUFFIX.length);
+    const records = base.graveyard.map((r) => ({ id: r.data.id, sha256: recordContentSha256(r), state: "accepted" }));
+    const next = structuredClone(base);
+    next.nodes = next.nodes.filter((n) => n.data.id !== id);
+    next.nodes.push({ ...node("state", {
+      id, type: "web-digest", stratum: "core-protocol", targets: ["SPC-state"], themes: ["state"],
+      records, inputs_merkle_root: computeInputsMerkleRoot(records), ...extra,
+    }), path: `web/digests/${id}.md` });
+    return next;
+  }
+
+  it("opens one replacement when an imported digest is removed, but waits for one that never arrived", async () => {
+    const { env, first, changed, pr, lease } = await submittedDigest();
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr })).status).toBe(200);
+    importRepo(env.ctx, "stale", "system:import", structuredClone(changed));
+    expect(replenishDigests(env.ctx, "not-arrived")).toEqual({ opened: [], closed: [] });
+    // No replenishment between the two imports: the import itself has to remember the file.
+    importRepo(env.ctx, "published", "system:import", withDigest(changed, first.subject!, { task: first.id, lease }));
+    importRepo(env.ctx, "removed", "system:import", structuredClone(changed));
+    expect(allAudit(env.ctx.db).filter((e) => e.op === DIGEST_IMPORTED && e.object === first.id)).toHaveLength(1);
+    const replaced = replenishDigests(env.ctx, "replace");
+    expect(replaced.opened).toHaveLength(1);
+    expect(taskRow(env.ctx, replaced.opened[0]!)?.scope).toContain("Member records: GRV-000921, GRV-000922.");
+    importRepo(env.ctx, "removed-again", "system:import", structuredClone(changed));
+    expect(replenishDigests(env.ctx, "retry")).toEqual({ opened: [], closed: [] });
+  });
+
+  it("recognizes a merged refresh that keeps its first task and lease and recomputes its inputs", async () => {
+    const { env, first, changed, pr, lease } = await submittedDigest();
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr })).status).toBe(200);
+    const origin = { task: first.id, lease };
+    const stale = withDigest(env.ctx.repo!, first.subject!, origin);
+    stale.graveyard[0]!.body += " More evidence.";
+    importRepo(env.ctx, "published-stale", "system:import", stale);
+    const second = replenishDigests(env.ctx, "refresh").opened[0]!;
+    expect(taskRow(env.ctx, second)).toMatchObject({ subject: first.subject, subject_round: 2 });
+    const token = await contributor(env, B);
+    const packet = await j(await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: second } }));
+    expect((await env.req("POST", `/api/v1/leases/${packet.lease.id}/submissions`, { token, body: { pr: 803, claim: "digest", evidence: "e", closing: true } })).status).toBe(200);
+    // The inputs move again before the author writes the refresh, so its root is not the assigned one.
+    const moved = structuredClone(stale);
+    moved.graveyard[0]!.body += " Even more evidence.";
+    importRepo(env.ctx, "moved", "system:import", moved);
+    expect((await env.internal("/internal/events", { type: "pr.opened", pr: 803, author: B, lease: packet.lease.id })).status).toBe(200);
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr: 803 })).status).toBe(200);
+    importRepo(env.ctx, "stale-after-refresh", "system:import", structuredClone(moved));
+    expect(replenishDigests(env.ctx, "refresh-not-arrived")).toEqual({ opened: [], closed: [] });
+    const refreshed = withDigest(moved, first.subject!, origin);
+    importRepo(env.ctx, "refreshed", "system:import", refreshed);
+    const later = structuredClone(refreshed);
+    later.graveyard[0]!.body += " Later evidence.";
+    importRepo(env.ctx, "later-change", "system:import", later);
+    const third = replenishDigests(env.ctx, "next-round").opened;
+    expect(third).toHaveLength(1);
+    expect(taskRow(env.ctx, third[0]!)).toMatchObject({ subject: first.subject, subject_round: 3 });
+  });
+
+  it("reserves exact open memberships across insertion and replay, then renews changed inputs in place", () => {
+    const { env, repo, first } = digestEnv();
+    const entries = allAudit(env.ctx.db);
+    const assignment = entries.find((e) => e.op === "task.synthesize" && e.object === first.id)!.data;
+    expect(assignment).toMatchObject({ record_ids: ["GRV-000921", "GRV-000922"], inputs_merkle_root: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const expanded = structuredClone(repo);
+    expanded.graveyard.push(grvRecord("GRV-000920", "SPC-state"), grvRecord("GRV-000923", "SPC-state"));
+    importRepo(env.ctx, "insert", "system:import", expanded);
+    const second = replenishDigests(env.ctx, "new-members");
+    expect(second.opened).toHaveLength(1);
+    expect(second.closed).toEqual([]);
+    const task = taskRow(env.ctx, second.opened[0]!)!;
+    expect(task.scope).toContain("Member records: GRV-000920, GRV-000923.");
+    expect(task.subject).toBe("DIG-core-protocol-0002#digest");
+    expect(taskRow(env.ctx, first.id)?.scope).toBe(first.scope);
+    const changed = structuredClone(expanded);
+    changed.graveyard[0]!.body = "Updated evidence.";
+    importRepo(env.ctx, "changed", "system:import", changed);
+    const renewal = replenishDigests(env.ctx, "renew");
+    expect(renewal.closed).toEqual([first.id]);
+    expect(renewal.opened).toHaveLength(1);
+    const replacement = taskRow(env.ctx, renewal.opened[0]!)!;
+    expect(replacement).toMatchObject({ subject: first.subject, subject_round: 2 });
+    expect(replacement.scope).toContain("Member records: GRV-000921, GRV-000922.");
+    expect(replacement.scope).not.toBe(first.scope);
+    const history = allAudit(env.ctx.db);
+    expect(history.find((e) => e.op === "task.state" && e.object === first.id)?.reason).toBe(DIGEST_CHANGED);
+    const fresh = makeCtx({ db: openDb(":memory:"), clock: env.clock, github: env.gh, repoRoot: FIXTURE,
+      config: defaultConfig(), secrets: env.ctx.secrets, policy: env.ctx.policy, random: () => 0, repo: changed });
+    rebuildFromAudit(fresh, history);
+    expect(taskRow(fresh, first.id)?.base_state).toBe("done");
+    expect(taskRow(fresh, replacement.id)?.scope).toBe(replacement.scope);
+    // Rebuild reads the fixture checkout. Re-import the same merged tree seen by the live server.
+    importRepo(fresh, "replayed-import", "system:import", changed);
+    expect(replenishDigests(fresh, "replayed")).toEqual({ opened: [], closed: [] });
+  });
+
+  it("keeps a held assignment unchanged during drift, counts it toward the cap and never dispatches a partial replacement", () => {
+    const { env, repo, first } = digestEnv();
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(`INSERT INTO leases
+      (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+      VALUES ('LSE-000921', ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'active', ?)`)
+      .run(first.id, A, now, now, now, now, now);
+    const changed = structuredClone(repo);
+    changed.graveyard.shift();
+    for (const id of ["GRV-000901", "GRV-000902", "GRV-000903", "GRV-000904"]) changed.graveyard.push(grvRecord(id, "SPC-state"));
+    importRepo(env.ctx, "changed", "system:import", changed);
+    const result = replenishDigests(env.ctx, "held");
+    expect(result.opened).toHaveLength(1);
+    expect(result.closed).toEqual([]);
+    expect(taskRow(env.ctx, first.id)?.scope).toBe(first.scope);
+    expect(replenishDigests(env.ctx, "full")).toEqual({ opened: [], closed: [] });
+    env.ctx.db.prepare("UPDATE leases SET state = 'released' WHERE task = ?").run(first.id);
+    const nextBatch = replenishDigests(env.ctx, "released");
+    expect(nextBatch.closed).toEqual([first.id]);
+    expect(nextBatch.opened).toHaveLength(1);
+    expect(taskRow(env.ctx, nextBatch.opened[0]!)?.scope).toContain("Member records: GRV-000903, GRV-000904.");
+  });
+
   it("lease knowledge_context immediately drops promoted misalignments and reflects live designations without re-importing repo", async () => {
     const env = makeEnv();
     const repo = structuredClone(loadRepo(FIXTURE)) as RepoContent;
@@ -640,5 +917,113 @@ describe("Knowledge Atlas parity with live designations & promoted misalignments
     const root2 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(secondTask.scope)?.[1];
     expect(root2).toBeTruthy();
     expect(root2).not.toBe(root1);
+  });
+
+  it("replenishDigests does not re-mint a stale digest task while a prior digest task is answered or in review (#41660)", () => {
+    const pol = structuredClone(POLICY) as Policy;
+    pol.strata = {
+      ...pol.strata!,
+      synthesis: {
+        ...pol.strata!.synthesis,
+        auto_dispatch_digests: true,
+        min_records_per_digest: 2,
+        target_records_per_digest: 10,
+        max_open_digest_tasks: 3,
+        digest_priority: 52,
+      },
+    };
+    const env = makeEnv({ policy: pol });
+    const repo = structuredClone(loadRepo(FIXTURE)) as RepoContent;
+    repo.nodes.push(node("state"));
+    repo.findings = [];
+    repo.graveyard.push(grvRecord("GRV-000921", "SPC-state"), grvRecord("GRV-000922", "SPC-state"));
+    importRepo(env.ctx, "imp-dig-dup-1", "system:import", repo);
+
+    const r1 = replenishDigests(env.ctx, "dig-dup-1");
+    expect(r1.opened).toHaveLength(1);
+    const firstTask = all<TaskRow>(env.ctx.db, "SELECT * FROM tasks WHERE id = ?", r1.opened[0]!)[0]!;
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES ('LSE-095001', ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)`,
+    ).run(firstTask.id, A, now, now, now, now, now);
+    env.ctx.db.prepare("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (95001, ?, 'merged', 'LSE-095001', ?)").run(A, now);
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE id = ?").run(firstTask.id);
+
+    expect(replenishDigests(env.ctx, "dig-dup-2")).toEqual({ opened: [], closed: [] });
+
+    env.ctx.db.prepare("UPDATE prs SET state = 'open' WHERE pr = 95001").run();
+    expect(replenishDigests(env.ctx, "dig-dup-3")).toEqual({ opened: [], closed: [] });
+
+    env.ctx.db.prepare("UPDATE prs SET state = 'closed' WHERE pr = 95001").run();
+    expect(replenishDigests(env.ctx, "dig-dup-4").opened).toHaveLength(1);
+  });
+
+  it("replenishDigests mints a changed shard generation while its old PR stays merged, and never repeats an identical generation (#41660)", () => {
+    const pol = structuredClone(POLICY) as Policy;
+    pol.strata = {
+      ...pol.strata!,
+      synthesis: {
+        ...pol.strata!.synthesis,
+        auto_dispatch_digests: true,
+        min_records_per_digest: 2,
+        target_records_per_digest: 10,
+        max_open_digest_tasks: 3,
+        digest_priority: 52,
+      },
+    };
+    const env = makeEnv({ policy: pol });
+    const repo = structuredClone(loadRepo(FIXTURE)) as RepoContent;
+    repo.nodes.push(node("state"));
+    repo.findings = [];
+    repo.graveyard.push(grvRecord("GRV-000931", "SPC-state"), grvRecord("GRV-000932", "SPC-state"));
+    importRepo(env.ctx, "imp-dig-gen-1", "system:import", repo);
+
+    const r1 = replenishDigests(env.ctx, "dig-gen-1");
+    expect(r1.opened).toHaveLength(1);
+    const firstTask = all<TaskRow>(env.ctx.db, "SELECT * FROM tasks WHERE id = ?", r1.opened[0]!)[0]!;
+    const root1 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(firstTask.scope)?.[1];
+    expect(root1).toBeTruthy();
+
+    // Old generation answered by a merged PR that remains merged, and retired as answered.
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES ('LSE-095101', ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)`,
+    ).run(firstTask.id, A, now, now, now, now, now);
+    env.ctx.db.prepare("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (95101, ?, 'merged', 'LSE-095101', ?)").run(A, now);
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE id = ?").run(firstTask.id);
+
+    // Same generation is not re-minted while its merged answer stands.
+    expect(replenishDigests(env.ctx, "dig-gen-2")).toEqual({ opened: [], closed: [] });
+
+    // A changed shard input root is a new generation: mint a new refresh even with the old PR still merged.
+    env.ctx.db.prepare(
+      `INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, decided_at, promoted_at)
+       VALUES ('MIS-000932', 'GRV-000932', 'GML-932', ?, 'Overturned', 'Counterexample found', 'TASK-932', 'promoted', ?, ?, ?)`,
+    ).run(A, now, now, now);
+    const r2 = replenishDigests(env.ctx, "dig-gen-3");
+    expect(r2.opened).toHaveLength(1);
+    const secondTask = all<TaskRow>(env.ctx.db, "SELECT * FROM tasks WHERE id = ?", r2.opened[0]!)[0]!;
+    const root2 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(secondTask.scope)?.[1];
+    expect(root2).toBeTruthy();
+    expect(root2).not.toBe(root1);
+    expect(secondTask.subject).toBe(firstTask.subject);
+    expect(secondTask.title).toBe(firstTask.title);
+
+    // Claim and retirement duplicate screens are scoped to the same input generation: new task is not duplicate-answered.
+    expect(duplicateWithheld(env.ctx, secondTask)).toBeNull();
+    importRepo(env.ctx, "imp-dig-gen-2", "system:import", repo);
+    expect(all<{ base_state: string }>(env.ctx.db, "SELECT base_state FROM tasks WHERE id = ?", secondTask.id)[0]?.base_state).toBe("open");
+
+    // An open or answered task for the new generation likewise suppresses only repeated identical work.
+    expect(replenishDigests(env.ctx, "dig-gen-4").opened).toEqual([]);
+    env.ctx.db.prepare(
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES ('LSE-095102', ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)`,
+    ).run(secondTask.id, A, now, now, now, now, now);
+    env.ctx.db.prepare("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (95102, ?, 'merged', 'LSE-095102', ?)").run(A, now);
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE id = ?").run(secondTask.id);
+    expect(replenishDigests(env.ctx, "dig-gen-5").opened).toEqual([]);
   });
 });

@@ -1,8 +1,11 @@
 // The live-state snapshot the task API exports (REQ-604, REQ-612, REQ-1303) and the site renders.
 // Contract between api/ (producer: GET /api/v1/snapshot and data/api-manifest.json) and site/ (consumer at build time).
+import type { AutoReviewVerdict } from "./auto-review.ts";
+import type { ResearchBoard, ResearchCouncil } from "./research-whiteboard.ts";
 import type { Envelope } from "./envelope.ts";
 import type { FollowUpView } from "./follow-ups.ts";
 import type { AgentDeclaration, FindingState, Severity, Tier, TaskState } from "./model.ts";
+import type { LedgerReasonCode } from "./ledger-reasons.ts";
 
 export interface SnapshotLease {
   id: string; // LSE-000001
@@ -76,6 +79,10 @@ export interface SnapshotLedgerEntry {
   at: string;
   agent?: AgentDeclaration | null;
   reverses?: number | null;
+  /** Why a reversal or reconcile-adjust row adjusted an earlier entry; additive, absent on ordinary entries. */
+  reason_code?: LedgerReasonCode;
+  /** Human sentence naming the linked original entry; additive. */
+  note?: string;
 }
 
 export interface SnapshotPerson {
@@ -142,7 +149,9 @@ export interface SnapshotOrchestratorRun {
   id: string;
   at: string;
   inputs: Record<string, number>;
-  actions: { type: string; object: string; inverse: string }[];
+  actions: { type: string; object: string; inverse: string; status?: "planned" | "done" | "failed" }[];
+  dry_run?: boolean;
+  council?: ResearchCouncil;
   dropped: { type: string; reason: string }[];
   prs: string[];
   spend_usd: number;
@@ -178,9 +187,51 @@ export interface GuardrailStats {
   held: GuardrailHeldTask[];
 }
 
+export interface SnapshotMirrorPublication {
+  finding_id: string;
+  mirror_key: string;
+  mirror_repo: string;
+  kind: "issue" | "draft-pr" | "fix-pr";
+  github_number: number;
+  github_url: string;
+  branch: string | null;
+  pinned_commit: string;
+  state: "open" | "closed" | "merged";
+  published_at: string;
+  updated_at: string;
+}
+
+export interface SnapshotMirrorFeedbackEntry {
+  id: string;
+  finding_id: string;
+  mirror_key: string;
+  mirror_repo: string;
+  github_number: number;
+  actor_github_id: number;
+  actor_login: string;
+  actor_tier: "upstream_maintainer" | "implementer" | "shrincs_maintainer" | "trusted" | "community";
+  authoritative: boolean;
+  usefulness: "useful" | "not-useful" | "needs-info" | null;
+  disposition: "confirmed" | "already-fixed" | "intended-behavior" | "noise" | "invalid" | "needs-repro" | null;
+  severity_signal: "lower" | "higher" | null;
+  body: Envelope | null;
+  labels: string[];
+  second_look_task: string | null;
+  created_at: string;
+}
+
+export interface SnapshotMirrors {
+  publications: SnapshotMirrorPublication[];
+  feedback: SnapshotMirrorFeedbackEntry[];
+}
+
 export interface ApiSnapshot {
   schema: "shrincs-api-snapshot/1";
   generated_at: string;
+  /** Number of ledger entries included in this snapshot (the public ledger watermark). */
+  ledger_entry_count: number;
+  /** Highest ledger sequence number in this snapshot, or null when the ledger is empty. */
+  ledger_max_seq: number | null;
   status: SnapshotStatus;
   tasks: SnapshotTaskLive[];
   leases: SnapshotLease[];
@@ -189,6 +240,7 @@ export interface ApiSnapshot {
   people: SnapshotPerson[];
   intake: SnapshotIntake[];
   orchestrator_runs: SnapshotOrchestratorRun[];
+  research?: ResearchBoard;
   /** Derived follow-up leads from the last imported main (ADR 0016). Additive; absent in older snapshots. */
   follow_ups?: SnapshotFollowUp[];
   /** Implementer roster and add-only entries (ADR 0025). Public; additive; absent in older snapshots. */
@@ -197,6 +249,8 @@ export interface ApiSnapshot {
   guardrails?: GuardrailStats;
   /** Automatic AI designations (ADR 0035). Public; additive; absent in older snapshots. */
   designations?: SnapshotDesignation[];
+  /** Signed offline runner execution attestations. Public; additive; absent in older snapshots. */
+  execution_attestations?: SnapshotExecutionAttestation[];
   /** Questions put to the swarm through POST /api/v1/questions (ADR 0039). Public; additive; absent in older snapshots. */
   questions?: SnapshotQuestion[];
   /**
@@ -209,6 +263,8 @@ export interface ApiSnapshot {
    * automatic review and do not settle a finding on their own). Additive; absent in older snapshots.
    */
   require_final_auto_review?: boolean;
+  /** Clean organizational mirror publications and maintainer/trusted feedback (additive; absent in older snapshots). */
+  mirrors?: SnapshotMirrors;
 }
 
 export interface SnapshotEscalationClosed {
@@ -235,14 +291,28 @@ export function requireFinalAutoReviewFromSnapshot(snapshot: { require_final_aut
   return Array.isArray(snapshot.designations) && snapshot.designations.some((d) => d && typeof (d as { object?: unknown }).object === "string");
 }
 
+export interface SnapshotExecutionAttestation {
+  object: string;
+  content_hash: string;
+  job_type: string;
+  status: "passed" | "failed" | "skipped" | "timeout" | "error";
+  exit_code: number;
+  duration_s: number;
+  toolchain_digest: string | null;
+  log_excerpt: string;
+  check_url: string | null;
+  at: string;
+  delivery_key: string;
+}
+
 export interface SnapshotDesignation {
   object: string;
   kind: "finding" | "object";
-  verdict: "valid" | "invalid" | "duplicate" | "needs-info" | "out-of-scope";
+  verdict: AutoReviewVerdict;
   severity: string | null;
   confidence: number;
   duplicate_of: string | null;
-  citations: { pin: string; path: string; lines?: string; check: string; note?: string }[];
+  citations: { pin: string; path: string; lines?: string; check: string; note?: string; panel_counts?: Record<"supports" | "contradicts" | "not-found", number> }[];
   reasoning: string;
   model: string;
   cost_usd: number;
@@ -304,6 +374,8 @@ export function emptySnapshot(now = new Date().toISOString()): ApiSnapshot {
   return {
     schema: "shrincs-api-snapshot/1",
     generated_at: now,
+    ledger_entry_count: 0,
+    ledger_max_seq: null,
     status: {
       generated_at: now,
       components: [],
