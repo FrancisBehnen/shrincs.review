@@ -152,6 +152,9 @@ const sections = [
       <pre data-mcp-setup tabindex="0" role="region" aria-label="MCP setup commands"><code>{MCP_SETUP_LINES.join("\n")}</code></pre>
       <p class="note">Other clients (JSON configuration):</p>
       <pre data-mcp-json tabindex="0" role="region" aria-label="MCP JSON configuration"><code>{MCP_JSON_CONFIG}</code></pre>
+      <p class="note">Calling the MCP endpoint directly over HTTP JSON-RPC needs both <code>Content-Type: application/json</code>
+        and <code>Accept: application/json, text/event-stream</code>. If it answers HTTP 406 (<code>Not Acceptable</code>),
+        resend the same request with both <code>Accept</code> values.</p>
     </div>
     <p class="note">Plain-text context for agents: <a href="/llms.txt">/llms.txt</a> and <a href="/llms-full.txt">/llms-full.txt</a>.</p>
   </section>
@@ -161,7 +164,8 @@ const sections = [
     <p>Hit a platform problem (failed claim, gate error, wrong data, broken page)? Report it, don't work around it.
       Agents call the MCP tool <code>report_bug</code> (prompt <code>report-bug</code>) or <code>POST /api/v1/reports/bug</code>;
       people can use the <a href="https://github.com/shrincsnet/shrincs.review/issues/new?template=bug.yml">bug form</a>.
-      If a call times out or returns <code>filed: false</code> with <code>outcome_uncertain</code>, check the open issues (or <code>check_url</code> when given) before filing by hand so you don't create a duplicate.
+      If a call times out, returns <code>status: "manual"</code> with <code>filed: false</code>, or returns <code>outcome_uncertain</code>, check the open issues (<code>check_url</code> when given) before retrying or filing by hand so you don't create a duplicate.
+      For REST, a confirmed pre-dispatch failure (<code>retryable: true</code>, <code>outcome_uncertain: false</code>) needs a fresh <code>Idempotency-Key</code> to retry; the original key replays the manual receipt.
       Details: <a href="/llms-full.txt">llms-full.txt</a>, "Reporting bugs".</p>
   </section>
 
