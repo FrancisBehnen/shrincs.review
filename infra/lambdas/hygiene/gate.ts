@@ -3,7 +3,7 @@
 // The check-run output carries only structured fields generated here (REQ-577) — never free text from the PR.
 import { checkPr, type CommitInput, type PrFile, type PrForm } from "../../../checker/src/pr.ts";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
-import { SEQ_ID } from "../../../checker/src/ids.ts";
+import { EXP_ID, SEQ_ID } from "../../../checker/src/ids.ts";
 import { checkFindingMissionScope } from "../../../checker/src/finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "../../../checker/src/follow-ups.ts";
 import { BUG_CREDITS_PATH, checkBugCreditChanges } from "../../../checker/src/governance.ts";
@@ -82,6 +82,38 @@ export interface GateInput {
   queueHeadChanged?: boolean;
   /** Gate clock (ISO 8601), for the follow-up `created` bound (ADR 0016); defaults to the current time. */
   now?: string;
+}
+
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * ADR 0035 amendment (issue #43896): after reviews, an author may correct only the finding's `pins` (and the
+ * `updated` date), keeping the body, `review_round` and every other metadata field unchanged, so the existing
+ * counted reviews stay valid and the automatic review re-runs against the corrected pins.
+ */
+export function isPinsOnlyAmendment(baseText: string, headText: string): boolean {
+  let base: ReturnType<typeof parseFrontMatter>;
+  let head: ReturnType<typeof parseFrontMatter>;
+  try {
+    base = parseFrontMatter(baseText);
+    head = parseFrontMatter(headText);
+  } catch {
+    return false;
+  }
+  if (base.body !== head.body) return false;
+  const relevant = (data: Record<string, unknown>) => {
+    const { pins: _pins, updated: _updated, ...rest } = data;
+    return { ...rest, review_round: rest.review_round ?? 1 };
+  };
+  return canonicalJson(relevant(base.data)) === canonicalJson(relevant(head.data));
 }
 
 export interface GateDecision {
@@ -166,14 +198,17 @@ function supersedesTargets(data: Record<string, unknown>): string {
   return JSON.stringify(targets.sort());
 }
 
-const FOREIGN_FROZEN_FIELDS = ["kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease"] as const;
+const FOREIGN_FROZEN_FIELDS = [
+  "kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease",
+  "statement_ref", "assumptions", "kernel_type_hash", "system", "model_scope", "origin",
+] as const;
 
 const LEASE_FREE_KINDS = new Set(["withdrawal", "amendment", "proposal", "maintainer", "orchestrator"]);
 
 /** Rule of a new record whose sequential ID is not reserved to the PR's lease or author (issue 1166). */
 export const ID_NOT_RESERVED = "gate.id-not-reserved";
 /** Prefixes of the sequential IDs the Task API hands out per lease or person (`POST /ids/reserve`, lease issue). */
-const RESERVED_PREFIXES = new Set(["FND", "REV", "GRV", "LEAD", "TASK", "PRF", "TVS", "ADP", "QST"]);
+const RESERVED_PREFIXES = new Set(["FND", "REV", "GRV", "LEAD", "TASK", "PRF", "TVS", "ADP", "QST", "EXP"]);
 
 /**
  * New records (added or renamed files) whose front-matter `id` is a sequential ID of a reserved prefix that is not in
@@ -192,8 +227,18 @@ export function unreservedRecordIds(files: PrFile[], contents: Record<string, st
     } catch {
       continue; // not a record (evidence, notes); the validator reports broken records
     }
-    if (typeof id !== "string" || !SEQ_ID.test(id) || !RESERVED_PREFIXES.has(id.split("-")[0] ?? "")) continue;
-    if (!reserved.has(id)) out.push({ path: f.path, id });
+    if (typeof id !== "string") continue;
+    let reservedKey: string;
+    if (EXP_ID.test(id)) {
+      // The API reserves an explainer's `EXP-<nnn>` prefix; the record ID adds `-<slug>`.
+      reservedKey = id.split("-").slice(0, 2).join("-");
+    } else if (SEQ_ID.test(id) && RESERVED_PREFIXES.has(id.split("-")[0] ?? "")) {
+      reservedKey = id;
+    } else {
+      continue;
+    }
+    if (!RESERVED_PREFIXES.has(reservedKey.split("-")[0] ?? "")) continue;
+    if (!reserved.has(reservedKey)) out.push({ path: f.path, id });
   }
   return out;
 }
@@ -245,6 +290,7 @@ function inspectGuardrails(
 
 function checkRecordOwnershipAndImmutability(
   input: GateInput,
+  policy: Policy,
   kind: string | undefined,
   findingId: string | undefined,
   isRecordPr: boolean,
@@ -264,6 +310,21 @@ function checkRecordOwnershipAndImmutability(
         level: "error",
       });
     }
+  }
+
+  // 1b. Modifying an existing proof source file requires a maintainer or independent approval.
+  const independentApprovals = input.approvals.filter((a) => a.user_id !== authorId && !a.involved);
+  const peerTiers = policy.tiers.launch_open_tiers === true ? LAUNCH_APPROVER_TIERS : APPROVER_TIERS;
+  const proofEditApproved = independentApprovals.some((a) => a.maintainer)
+    || independentApprovals.filter((a) => peerTiers.has(a.tier)).length >= 2;
+  for (const f of input.files) {
+    if (f.status !== "modified" || !/^proofs\/(?:lean\/review|rocq)\//.test(f.path) || proofEditApproved) continue;
+    out.push({
+      path: f.path,
+      rule: "gate.foreign-proof-edit",
+      message: "modifying an existing proof source file requires a maintainer or independent approval",
+      level: "error",
+    });
   }
 
   // 2. Newly added records on future PRs must carry `authors[0] === pr.author_id` and a fresh `created` date.
@@ -348,6 +409,14 @@ function checkRecordOwnershipAndImmutability(
         level: "error",
       });
     }
+    if (head.scope_author_maintainer === true && base?.scope_author_maintainer !== true) {
+      out.push({
+        path: f.path,
+        rule: "gate.maintainer-flag-only",
+        message: "only a maintainer may set scope_author_maintainer: true",
+        level: "error",
+      });
+    }
   }
 
   // 2c. `promoted_to_finding` marks a graveyard record as promoted on the owner's model track and gives it guardrail
@@ -394,14 +463,25 @@ function checkRecordOwnershipAndImmutability(
               level: "error",
             });
           } else if (kind === "amendment" && input.amendmentBase && (input.amendmentBase.reviews > 0 || input.amendmentBase.decisions > 0 || input.amendmentBase.withdrawn)) {
-            // ADR-1002: one amendment, before review. Afterwards it could cut the claimed severity under a refutation
-            // (shrinking the penalty) or raise review_round to set every counted review aside.
-            out.push({
-              path: fndPath,
-              rule: "gate.amendment-after-review",
-              message: "a finding can only be amended before it has reviews, decisions or a withdrawal",
-              level: "error",
-            });
+            // ADR-1002: before review one amendment is allowed. After reviews only a pins-only correction is allowed
+            // (ADR 0035 amendment, issue #43896): it keeps review_round and every other field/body unchanged, so the
+            // counted reviews stay valid and the automatic review re-runs against the corrected pins. Otherwise an
+            // amendment could cut the claimed severity under a refutation or raise review_round to set reviews aside.
+            const base = input.amendmentBase;
+            const headText = input.contents[fndPath];
+            const pinsOnly = base.reviews > 0 && base.decisions === 0 && !base.withdrawn && headText !== undefined
+              && isPinsOnlyAmendment(baseText, headText)
+              && input.files.every((file) => file.path === fndPath);
+            if (!pinsOnly) {
+              out.push({
+                path: fndPath,
+                rule: "gate.amendment-after-review",
+                message: base.reviews > 0 && base.decisions === 0 && !base.withdrawn
+                  ? "after reviews, an amendment may only change the finding's pins and updated date, keeping the body and review_round unchanged"
+                  : "a finding can only be amended before it has reviews, decisions or a withdrawal",
+                level: "error",
+              });
+            }
           } else if (kind === "amendment" && input.contents[fndPath] !== undefined) {
             const headData = parseFrontMatter(input.contents[fndPath]!, fndPath).data;
             if (
@@ -432,7 +512,17 @@ function checkRecordOwnershipAndImmutability(
       if (f.path.startsWith("people/") || (kind === "amendment" && findingId && f.path === `findings/${findingId}/finding.md`)) continue;
       const baseText = input.baseContents[f.path];
       const headText = input.contents[f.path];
-      if (baseText === undefined || headText === undefined) continue;
+      if (baseText === undefined) {
+        // SEC-08: Fail closed rather than silently skipping ownership/immutability checks when base text could not be read.
+        out.push({
+          path: f.path,
+          rule: "gate.base-unreadable",
+          message: `could not read base-branch copy of ${f.path} to verify record ownership and immutability`,
+          level: "error",
+        });
+        continue;
+      }
+      if (headText === undefined) continue;
       try {
         const baseData = parseFrontMatter(baseText, f.path).data;
         const headData = parseFrontMatter(headText, f.path).data;
@@ -452,6 +542,20 @@ function checkRecordOwnershipAndImmutability(
             message: "modified records may not alter id, created date, or authors",
             level: "error",
           });
+        }
+        // Graveyard records keep their task/lease binding (and a task-referencing subject) fixed on modification.
+        if (/^graveyard\/[^/]+\.md$/.test(f.path)) {
+          const frozen = ["task", "lease"];
+          if (/^TASK-/.test(String(baseData.subject ?? "")) || /^TASK-/.test(String(headData.subject ?? ""))) frozen.push("subject");
+          const changed = frozen.filter((k) => JSON.stringify(headData[k] ?? null) !== JSON.stringify(baseData[k] ?? null));
+          if (changed.length > 0) {
+            out.push({
+              path: f.path,
+              rule: "gate.immutable-metadata",
+              message: `modified graveyard records may not alter ${changed.join(", ")}`,
+              level: "error",
+            });
+          }
         }
         // Deprecating a record reverses its authors' points; only one of its authors (or a maintainer) may do it.
         if (headData.deprecated && !baseData.deprecated && !baseAuthors.includes(authorId)) {
@@ -510,13 +614,20 @@ function reasonFor(rule: string): ReasonCode {
 
 /**
  * ADR 0047 (no backdating): when the PR changes governance/bug-credits.yaml, compare it with the base branch's copy.
- * A new file is compared with an empty list; a modified file whose base text was not read is not checked here.
+ * A new file is compared with an empty list; a modified file whose base text was not read fails closed (SEC-08).
  */
 function bugCreditChanges(input: GateInput): Issue[] {
   const f = input.files.find((x) => x.path === BUG_CREDITS_PATH);
   if (!f || f.status === "removed") return [];
   const base = f.status === "added" ? "" : input.bugCreditsBase;
-  if (base === undefined) return [];
+  if (base === undefined) {
+    return [{
+      path: BUG_CREDITS_PATH,
+      rule: "bug-credit.base-unreadable",
+      message: `could not read base-branch copy of ${BUG_CREDITS_PATH} to verify bug-credit changes`,
+      level: "error",
+    }];
+  }
   return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
 }
 
@@ -550,7 +661,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     ...r.issues,
     ...checkFollowUpCap(input.contents, policy),
     ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
-    ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch }),
+    ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents }),
     ...bugCreditChanges(input),
     ...input.treeIssues,
   ].filter((i) => i.level === "error");
@@ -580,7 +691,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     && input.pr.author_id > 0 && String(input.pr.author_id) === input.orchestratorBotUserId;
   const isRecordPr = !r.platform && kind !== "maintainer";
 
-  for (const e of checkRecordOwnershipAndImmutability(input, kind, r.branch?.finding, isRecordPr)) {
+  for (const e of checkRecordOwnershipAndImmutability(input, policy, kind, r.branch?.finding, isRecordPr)) {
     errors.push(e);
     reasons.add(reasonFor(e.rule));
   }
@@ -689,12 +800,11 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const treeFlags = input.treeIssues.filter((i) => i.level !== "error");
   for (const f of treeFlags) notes.push(`flag: ${f.rule} ${cleanPath(f.path)}`);
 
-  // When lease verification was unreachable and the task kind is unknown, path rules could not be checked:
-  // fail the check cleanly with `lease-unverified` (never `paths.kind`, issue 3913) so the PR cannot merge unchecked
-  // while `waitsOnOthers` still keeps it off the author's failing-PR attention list.
-  const pathsUnchecked = needsLease && input.lease.status === "unreachable" && !input.lease.task_kind;
-  const failing = [...reasons].filter((x) => x !== "lease-unverified" && x !== "author-unverified");
-  const conclusion = failing.length === 0 && !pathsUnchecked ? "success" : "failure";
+  // SEC-08: Fail closed on any reason, including `lease-unverified` and `author-unverified`, so a PR whose lease,
+  // author tier, open-PR cap, or ID reservations could not be verified never receives a green `shrincs-gate`.
+  // `waitsOnOthers(reasons)` remains true for these waits, keeping the PR open, unclosed, off the author's
+  // failing-PR attention list, and exempt from sweeper staleness.
+  const conclusion = reasons.size === 0 ? "success" : "failure";
 
   // Say a verification hold clears by itself only when nothing else is wrong: beside a failure the author must fix
   // (or a close), "you do not need to push again" would contradict the fix.
