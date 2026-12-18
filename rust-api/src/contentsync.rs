@@ -2,14 +2,14 @@
 //! content current between releases: on a push to main, and on a fallback timer, it fetches the public repo at the pushed (or
 //! latest main) commit into a versioned directory outside the release, verifies it, imports it, and only then swaps `current`
 //! atomically. Any failure keeps the last good content and is audited and logged with the stable marker
-//! "ALERT content-sync-failed". Reads only: GitHub's commits, compare and tarball endpoints. Mirrors api/src/contentsync.ts.
+//! "ALERT content-sync-failed". Reads only: GitHub's commits, compare and tarball endpoints.
 //!
 //! **What is held when.** Fetching, unpacking and loading hold no lock and no connection. The import holds the writer, so other
 //! writes wait for it, and reads go on with the old content and the old rows: the import works on staged content
 //! (`Ctx::staged`), and the new rows and the new content come into force together (`App::publish`).
 use crate::{
     audit::{AuditInput, append_audit}, checker::{loader, model::RepoContent, policy::Policy}, context::App, db::{Db, Shared}, http_client::{Base, Fault, Http, Stop, read_json, send, within},
-    issuefiler::ReadCredential, js, tasks::{ImportResult, forget_answered_duplicates, import_repo}, util::{Error, Object},
+    issuefiler::ReadCredential, js, tasks::{ImportResult, forget_answered_duplicates, import_repo, prepare_content_for_import}, util::{Error, Object},
 };
 use futures_util::{FutureExt, StreamExt, future::{BoxFuture, Shared as SharedFuture}};
 use parking_lot::Mutex;
@@ -610,12 +610,12 @@ impl ContentSync {
         at.stage = "publish";
         let this = self.clone();
         let commit = target.clone();
-        let Some(result) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
+        let Some((result, writer_ms)) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
         if let Some(tell) = self.imported.get() {
             tell();
         }
         let mut line = json!({
-            "msg": "content-sync.imported", "sha": target.sha, "duration_ms": started.elapsed().as_millis() as u64,
+            "msg": "content-sync.imported", "sha": target.sha, "duration_ms": started.elapsed().as_millis() as u64, "writer_ms": writer_ms,
             "memory_mib": { "before": { "rss": before }, "loaded": { "rss": loaded }, "imported": { "rss": resident_mib() } },
         });
         let result = json!(result);
@@ -691,6 +691,8 @@ impl ContentSync {
             let policy = loader::load_policy(&root)?;
             let now = this.app.content.read().repo.clone();
             let repo = (this.opts.load)(&root, now.as_deref())?;
+            // Off the writer: what the import would otherwise work out while it holds every other write up.
+            prepare_content_for_import(&repo, &policy);
             Ok((root, policy, repo))
         }).await;
         self.check()?;
@@ -767,22 +769,21 @@ impl ContentSync {
     }
 
     /// Import first; swap `current` and state.json only after the import succeeded. None: the server stopped before it began.
-    fn import_and_swap(&self, v: Verified, target: &CommitInfo) -> Result<Option<ImportResult>, SyncError> {
-        let db = Db::hold(&self.writer);
-        // The wait for the writer can be long.
+    /// With the result, the milliseconds for which it held the writer: every other write waited that long.
+    fn import_and_swap(&self, v: Verified, target: &CommitInfo) -> Result<Option<(ImportResult, u64)>, SyncError> {
         if self.stop.stopped() {
             return Ok(None);
         }
-        let ctx = &self.app.ctx(db).staged();
         let io = |e: std::io::Error| SyncError::io(&e);
         let state_dir = &self.opts.state_dir;
         let (link, state_file) = (state_dir.join("current"), state_dir.join("state.json"));
+        // File staging needs no database and happens before the writer is taken.
         let stage = temp_dir(state_dir, ".publish-").map_err(io)?;
         let (next_link, next_state, prior_link, prior_state) = (stage.join("current"), stage.join("state.json"), stage.join("prior-current"), stage.join("prior-state.json"));
         let (mut link_published, mut state_published) = (false, false);
         // A file error inside the transaction keeps its code.
         let mut failed = None;
-        let result = (|| {
+        let prepared = (|| {
             if fs::symlink_metadata(&link).is_ok() {
                 symlink(fs::read_link(&link).map_err(io)?, &prior_link).map_err(io)?;
             }
@@ -790,26 +791,40 @@ impl ContentSync {
                 fs::copy(&state_file, &prior_state).map_err(io)?;
             }
             symlink(&target.sha, &next_link).map_err(io)?;
-            let synced_at = ctx.now_iso();
+            let synced_at = js::iso(self.app.host.now());
             let state = json!({ "sha": target.sha, "date": target.date, "at": synced_at, "synced_at": synced_at });
             fs::write(&next_state, format!("{}\n", js::stringify(&state))).map_err(io)?;
-            // All nested imports use savepoints; a failed publication also rolls back the ledger and queue.
-            self.app.publish(&ctx.db, || {
-                let ctx = &ctx.replace_content(|c| (c.policy, c.repo_root) = (Arc::new(v.policy), v.dir.to_string_lossy().into()));
-                let imported = import_repo(ctx, "content-sync", "system:content-sync", Some(Arc::new(v.repo)), true)?;
-                let mut data = json!(imported);
-                data["date"] = target.date.as_str().into();
-                let entry = append_audit(ctx, AuditInput {
-                    at: ctx.now_iso(), actor: "system:content-sync".into(), op: "content.sync", object: target.sha.clone(), prior_state: self.current_sha(), new_state: Some("imported".into()),
-                    request_id: "content-sync".into(), data, ..Default::default()
-                })?;
-                for (from, to, published) in [(&next_link, &link, &mut link_published), (&next_state, &state_file, &mut state_published)] {
-                    fs::rename(from, to).map_err(|e| { failed = Some(SyncError::io(&e)); Error::Internal(e.to_string()) })?;
-                    *published = true;
-                }
-                Ok((imported, ctx.content(), entry.seq))
-            }).map_err(internal)
+            Ok(())
         })();
+        if let Err(e) = prepared {
+            self.remove(&stage);
+            return Err(e);
+        }
+        let db = Db::hold(&self.writer);
+        let held = Instant::now();
+        // The wait for the writer can be long.
+        if self.stop.stopped() {
+            drop(db);
+            self.remove(&stage);
+            return Ok(None);
+        }
+        let ctx = self.app.ctx(db).staged();
+        // All nested imports use savepoints; a failed publication also rolls back the ledger and queue.
+        let result = self.app.publish(&ctx.db, || {
+            let ctx = &ctx.replace_content(|c| (c.policy, c.repo_root) = (Arc::new(v.policy), v.dir.to_string_lossy().into()));
+            let imported = import_repo(ctx, "content-sync", "system:content-sync", Some(Arc::new(v.repo)), true)?;
+            let mut data = json!(imported);
+            data["date"] = target.date.as_str().into();
+            let entry = append_audit(ctx, AuditInput {
+                at: ctx.now_iso(), actor: "system:content-sync".into(), op: "content.sync", object: target.sha.clone(), prior_state: self.current_sha(), new_state: Some("imported".into()),
+                request_id: "content-sync".into(), data, ..Default::default()
+            })?;
+            for (from, to, published) in [(&next_link, &link, &mut link_published), (&next_state, &state_file, &mut state_published)] {
+                fs::rename(from, to).map_err(|e| { failed = Some(SyncError::io(&e)); Error::Internal(e.to_string()) })?;
+                *published = true;
+            }
+            Ok((imported, ctx.content(), entry.seq))
+        }).map_err(internal);
         let mut rollback_failed = false;
         if result.is_ok() {
             let mut s = self.state.lock();
@@ -818,7 +833,7 @@ impl ContentSync {
                 s.date = Some(target.date.clone());
             }
         } else {
-            forget_answered_duplicates(ctx);
+            forget_answered_duplicates(&ctx);
             for (published, backup, destination, label) in [(link_published, &prior_link, &link, "current"), (state_published, &prior_state, &state_file, "state.json")] {
                 if published && (if fs::symlink_metadata(backup).is_ok() { fs::rename(backup, destination) } else { fs::remove_file(destination) }).is_err() {
                     rollback_failed = true;
@@ -826,10 +841,13 @@ impl ContentSync {
                 }
             }
         }
+        // The writer is free from here on.
+        drop(ctx);
+        let writer_ms = held.elapsed().as_millis() as u64;
         if !rollback_failed {
             self.remove(&stage);
         }
-        result.map(Some).map_err(|e| failed.unwrap_or(e))
+        result.map(|r| Some((r, writer_ms))).map_err(|e| failed.unwrap_or(e))
     }
 
     /// Keeps the content in use and the two newest others.
