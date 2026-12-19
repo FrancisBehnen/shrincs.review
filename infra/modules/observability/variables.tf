@@ -7,6 +7,12 @@ variable "alert_email" {
   type        = string
 }
 
+variable "secondary_alert_email" {
+  description = "Optional out-of-band external alert email (outside @shrincs.review / same-account SES) so alerts still arrive if SES or mail-forwarder is disrupted."
+  type        = string
+  default     = null
+}
+
 variable "lambda_function_names" {
   description = "Functions that get an Errors alarm."
   type        = list(string)
@@ -14,6 +20,18 @@ variable "lambda_function_names" {
 
 variable "webhook_function_name" {
   type = string
+}
+
+variable "mirror_webhook_function_name" {
+  description = "Optional mirror-webhook Lambda function name; when set, gets a 2-of-3 throttle alarm and bad-signature metric alarm."
+  type        = string
+  default     = null
+}
+
+variable "mirror_webhook_log_group_name" {
+  description = "Optional mirror-webhook CloudWatch log group name; defaults to /aws/lambda/<mirror_webhook_function_name>."
+  type        = string
+  default     = null
 }
 
 variable "orchestrator_function_name" {
@@ -30,6 +48,12 @@ variable "runner_alarms_enabled" {
 variable "sqs_queue_names" {
   description = "Queues that get an age-of-oldest-message alarm."
   type        = list(string)
+}
+
+variable "sqs_dlq_names" {
+  description = "Dead-letter queues that alarm immediately on any visible message."
+  type        = list(string)
+  default     = []
 }
 
 variable "health_check_ids" {
