@@ -96,12 +96,14 @@ check "lambda_zips_present" {
 }
 
 module "network" {
-  source                = "../../modules/network"
-  name_prefix           = var.name_prefix
-  region                = var.region
-  runner_bucket_names   = [local.buckets.staging, local.buckets.results]
-  main_vpc_bucket_names = [local.buckets.site, local.buckets.artifacts, local.buckets.backups, local.buckets.staging]
-  api_subnet_az         = var.api_subnet_az
+  source                     = "../../modules/network"
+  name_prefix                = var.name_prefix
+  region                     = var.region
+  runner_bucket_names        = [local.buckets.staging, local.buckets.results]
+  runner_staging_bucket_name = local.buckets.staging
+  runner_results_bucket_name = local.buckets.results
+  main_vpc_bucket_names      = [local.buckets.site, local.buckets.artifacts, local.buckets.backups, local.buckets.staging]
+  api_subnet_az              = var.api_subnet_az
 }
 
 module "egress_proxy" {
@@ -158,6 +160,7 @@ module "web_host" {
   site_workflow_path            = var.site_attestation_workflow
   min_site_sha                  = var.min_site_sha
   enable_waf                    = var.enable_waf
+  enable_artifacts_waf          = var.enable_artifacts_waf
 }
 
 module "github_app_broker" {
@@ -201,7 +204,6 @@ module "github_app_broker" {
     orchestrator = one(module.orchestrator[*].role_arn)
     webhost      = module.web_host.role_arn
     reporter     = module.web_host.role_arn
-    pulls        = module.web_host.role_arn
     deployer     = module.web_host.deployer_role_arn
     train        = one(module.merge_train[*].role_arn)
   }
@@ -316,25 +318,33 @@ module "dns" {
 }
 
 module "observability" {
-  source      = "../../modules/observability"
-  name_prefix = var.name_prefix
-  alert_email = var.alert_email
+  source                = "../../modules/observability"
+  name_prefix           = var.name_prefix
+  alert_email           = var.alert_email
+  secondary_alert_email = var.secondary_alert_email
   lambda_function_names = concat(
     module.github_app_broker.all_function_names,
     [module.web_host.deployer_function_name],
     flatten(module.runner_fleet[*].all_function_names),
     module.orchestrator[*].function_name,
+    flatten(module.mirror_bridge[*].all_function_names),
   )
-  webhook_function_name       = module.github_app_broker.function_names["webhook-ingest"]
-  site_deployer_function_name = module.web_host.deployer_function_name
-  api_log_group_name          = module.web_host.log_group_name
-  orchestrator_function_name  = one(module.orchestrator[*].function_name)
-  runner_alarms_enabled       = var.enable_runner_fleet
-  sqs_queue_names             = flatten(module.runner_fleet[*].queue_names)
-  health_check_ids            = module.dns.health_check_ids
-  artifacts_distribution_id   = module.web_host.artifacts_distribution_id
-  site_distribution_id        = module.web_host.distribution_id
-  llm_monthly_cap_usd         = var.llm_monthly_cap_usd
+  webhook_function_name         = module.github_app_broker.function_names["webhook-ingest"]
+  mirror_webhook_function_name  = one(module.mirror_bridge[*].webhook_function_name)
+  mirror_webhook_log_group_name = one(module.mirror_bridge[*].webhook_log_group_name)
+  site_deployer_function_name   = module.web_host.deployer_function_name
+  api_log_group_name            = module.web_host.log_group_name
+  orchestrator_function_name    = one(module.orchestrator[*].function_name)
+  runner_alarms_enabled         = var.enable_runner_fleet
+  sqs_queue_names = concat(
+    flatten(module.runner_fleet[*].queue_names),
+    flatten(module.mirror_bridge[*].queue_names),
+  )
+  sqs_dlq_names             = flatten(module.mirror_bridge[*].dlq_names)
+  health_check_ids          = module.dns.health_check_ids
+  artifacts_distribution_id = module.web_host.artifacts_distribution_id
+  site_distribution_id      = module.web_host.distribution_id
+  llm_monthly_cap_usd       = var.llm_monthly_cap_usd
 }
 
 module "github" {
@@ -343,6 +353,11 @@ module "github" {
   content_repo        = var.content_repo
   bot_app_id          = var.bot_app_id
   orchestrator_app_id = var.orchestrator_app_id
+  merge_train_bypass_app_ids = var.github_main_bypass_app_ids != null ? var.github_main_bypass_app_ids : (
+    var.enable_merge_train && var.merge_train_mode == "live"
+    ? [tonumber(var.merge_train_app == "queue" ? var.queue_app_id : var.train_app_id)]
+    : []
+  )
 
   # Keep the native check even for targeted ruleset applies. A follow-up must
   # match a reviewed canary SHA-256 to both hygiene.zip and the already-running

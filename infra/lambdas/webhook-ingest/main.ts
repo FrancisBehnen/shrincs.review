@@ -98,9 +98,11 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
         return;
       }
       case "hygiene":
-        // Hygiene only processes pull_request, pull_request_review, merge_group, and workflow_run; avoid invoking it
-        // on noisy check_run/check_suite/comment/discussion events (which it drops immediately on entry).
-        if (!/^(pull_request|pull_request_review|merge_group|workflow_run)\./.test(ev.kind)) return;
+        // Hygiene only processes pull_request, pull_request_review, merge_group, workflow_run, and opened/edited
+        // issues (manual Protocol 9.5 c labelling); avoid invoking it on noisy check_run/check_suite/comment/discussion
+        // events (which it drops immediately on entry).
+        if (!/^(pull_request|pull_request_review|merge_group|workflow_run)\./.test(ev.kind) &&
+            !(ev.issue && /^issues\.(?:opened|edited)$/.test(ev.kind))) return;
         await ports.invoker.invokeAsync(cfg.HYGIENE_FUNCTION_NAME, ev);
         return;
       case "merge-queue":
@@ -135,7 +137,13 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
         maxBodyBytes,
         putIfAbsent: (key, b) => ports.store.putIfAbsent(cfg.AUDIT_BUCKET, key, b, { contentType: "application/json" }),
         send: async (route, ev) => {
-          if (ev.repo !== null && !repos.has(ev.repo)) {
+          const isInstallationEvent = /^(?:installation|installation_repositories)(?:\.|$)/.test(ev.kind);
+          if (ev.repo === null) {
+            if (!(route === "api" && isInstallationEvent)) {
+              log.warn("webhook.missing-repo", { route });
+              return;
+            }
+          } else if (!repos.has(ev.repo)) {
             log.warn("webhook.foreign-repo", { route });
             return;
           }
