@@ -142,6 +142,9 @@ describe("merge-train checker isolation (train-host)", () => {
     expect(checker).toMatch(/^IPAddressAllow=localhost$/m);
     expect(checker).toMatch(/^InaccessiblePaths=[^\n]*\/var\/lib\/shrincs-train\/mirror\.git/m);
     expect(checker).toMatch(/^InaccessiblePaths=[^\n]*\/etc\/shrincs/m);
+    expect(checker).toMatch(/^PrivateNetwork=yes$/m);
+    // The daemon must be able to delete what the checker writes into the batch tree.
+    expect(checker).toMatch(/^Group=shrincs-work$/m);
     expect(checker).toMatch(/^SupplementaryGroups=shrincs-work$/m);
     expect(checker).toMatch(/^Requires=shrincs-train-firewall\.service$/m);
     expect(checker).not.toMatch(/EnvironmentFile/);
@@ -156,9 +159,18 @@ describe("merge-train checker isolation (train-host)", () => {
     for (const k of ["NoNewPrivileges=yes", "ProtectSystem=strict", "CapabilityBoundingSet=", "PrivateTmp=yes"]) expect(daemon).toMatch(new RegExp(`^${k}$`, "m"));
   });
 
-  it("install.sh refuses secrets in train.env and never starts the checker without the firewall", () => {
+  it("install.sh refuses secrets in train.env, never starts the checker without the firewall, and prunes old releases and stale worktrees", () => {
     expect(install).toMatch(/\(TOKEN\|SECRET\|PRIVATE_KEY\|PASSWORD\)/);
     expect(install).toMatch(/systemctl restart shrincs-train-firewall\.service \|\| die/);
     expect(install).toMatch(/must not be in group \$TRAIN_USER/);
+    expect(install).toContain("pruning old release");
+    expect(install).toContain("CURRENT_NAME=");
+    expect(install).toContain("prune_stale_worktrees");
+    expect(install).toContain("! -name 'batch-current'");
+  });
+
+  it("sizes daemon and checker cgroup memory limits for production headroom on the 8 GiB train host", () => {
+    expect(daemon).toMatch(/^MemoryMax=4400M$/m);
+    expect(checker).toMatch(/^MemoryMax=5500M$/m);
   });
 });
