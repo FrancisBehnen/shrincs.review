@@ -4,12 +4,13 @@
 //   runs on the merge result (GitHub's test merge commit, or the merge group's commit), a second tarball. The per-PR
 //   GitHub cost stays at roughly thirteen calls (01 REQ-762 hygiene share).
 // - Labels are differential and never touch `triage:` or `gate:` (01 §7.4); no PR comments are ever posted.
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import type { Designation } from "../../../checker/src/auto-review.ts";
@@ -17,15 +18,16 @@ import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
 import { FOLLOW_UP_TREE_RULES } from "../../../checker/src/follow-ups.ts";
-import { RecordCache } from "../../../checker/src/record-cache.ts";
+import { LeanRecordCache } from "../../../checker/src/lean-records.ts";
+import type { RecordCache } from "../../../checker/src/record-cache.ts";
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
-import { BudgetExhaustedError, GitHubClient, RateLimitedError, effectivePrAuthor, type GhPull } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError, effectivePrAuthor, type Download, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
-import { extractTarGz, safeRelative, type TarLimits } from "../lib/tar.ts";
+import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
 import { ArchiveCheckout } from "./archive-checkout.ts";
@@ -210,6 +212,110 @@ export class HeadFileCache {
   }
 }
 
+// Tarball downloads go straight to a redirect (codeload) after GitHub's API answers; that hop lives outside the
+// GitHubClient retry schedule. Under a burst of closed-PR events re-evaluating the same head (2026-12-17 21:32Z:
+// 52 codeload 429s on tarball b7efb8c7 in one minute) every invocation failed immediately, then Lambda retried the
+// whole event.
+// Retry here with bounded exponential backoff and equal jitter so concurrent failures spread out instead of
+// retrying in lockstep. Rate/budget errors are not transient and keep their identity.
+export const DOWNLOAD_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000];
+
+export interface DownloadRetryOptions {
+  readonly sleep?: Sleep;
+  readonly random?: () => number;
+  readonly delays?: readonly number[];
+}
+
+export function isTransientDownloadError(error: unknown): boolean {
+  if (error instanceof RateLimitedError || error instanceof BudgetExhaustedError) return false;
+  if (error instanceof GitHubError) return error.status === 403 || error.status === 408 || error.status === 429 || error.status >= 500;
+  if (error && typeof error === "object") {
+    const name = (error as { name?: unknown }).name;
+    return name === "TimeoutError" || name === "TypeError";
+  }
+  return false;
+}
+
+/** Effect workflow for `GitHubClient.downloadArchive` with jittered retries on transient redirect-hop failures. */
+export function downloadArchiveWithRetryEffect(
+  gh: Pick<GitHubClient, "downloadArchive">,
+  sha: string,
+  o: DownloadRetryOptions = {},
+): Effect.Effect<Download, unknown> {
+  const delays = o.delays ?? DOWNLOAD_RETRY_DELAYS_MS;
+  const random = o.random ?? Math.random;
+  return Effect.gen(function* () {
+    for (let attempt = 0; ; attempt++) {
+      const result = yield* Effect.result(Effect.tryPromise({ try: () => gh.downloadArchive(sha), catch: (error) => error }));
+      if (Result.isSuccess(result)) return result.success;
+      const error = result.failure;
+      if (attempt >= delays.length || !isTransientDownloadError(error)) return yield* Effect.fail(error);
+      const base = delays[attempt]!;
+      const unit = Math.max(0, Math.min(1, random()));
+      // 50%..100% of the base delay: exponential backoff with equal jitter.
+      const wait = Math.round(base * (0.5 + unit / 2));
+      yield* retryDelay(wait, o.sleep);
+    }
+  });
+}
+
+/**
+ * In-memory byte cap for `ArchiveCheckout` during merged-tree validation.
+ * `hygiene` runs with 10 GiB RAM (and `TreeValidation` keeps bodies off-heap in `LeanRecordCache`),
+ * while `.md`/`.yaml` content on `main` passed 1.15 GiB on 2026-12-19. Keeping the cap at 3 GiB avoids
+ * synchronous ~180k-file spills to `/tmp` (which take ~40s and risk `/tmp` ENOSPC on timed-out containers).
+ */
+export const VALIDATION_ARCHIVE_BYTE_LIMIT = 3 * 1024 * 1024 * 1024;
+
+/**
+ * Remove leaked `/tmp/validation-*` and `/tmp/tree-*` directories left behind if a previous Lambda invocation was
+ * SIGKILLed on timeout (skipping `Effect.acquireRelease` cleanup). Best-effort; returns count of removed dirs.
+ */
+export function cleanupLeakedHygieneScratchDirs(scratchRoot = tmpdir()): number {
+  let entries;
+  try {
+    entries = readdirSync(scratchRoot, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    if (!ent.name.startsWith("validation-") && !ent.name.startsWith("tree-")) continue;
+    try {
+      rmSync(join(scratchRoot, ent.name), { recursive: true, force: true });
+      removed++;
+    } catch {
+      // best effort
+    }
+  }
+  return removed;
+}
+
+const VALIDATION_ROOT_PREFIXES: ReadonlySet<string> = new Set([
+  "baseline/",
+  "tasks/",
+  "findings/",
+  "reviews/",
+  "decisions/",
+  "leads/",
+  "graveyard/",
+  "graph/",
+  "web/",
+  "explainer/",
+  "proofs/",
+  "crosstest/",
+  "people/",
+  "governance/",
+  "campaigns/",
+]);
+
+/** Repository paths `loadRepo` / `validateContent` inspect; skips platform/site/rust-api/infra/docs/tests/scripts. */
+export function shouldKeepValidationPath(relPath: string): boolean {
+  const slash = relPath.indexOf("/");
+  return slash > 0 && VALIDATION_ROOT_PREFIXES.has(relPath.slice(0, slash + 1));
+}
+
 const defaultGetHeadFile = GitHubClient.prototype.getHeadFile;
 const defaultGetHeadFileMode = GitHubClient.prototype.getHeadFileMode;
 const HEAD_FILE_MISS = Symbol("HeadFileMiss");
@@ -291,10 +397,11 @@ export class HeadTrees {
           }
         }
         t?.count("archives");
-        const download = port(() => this.gh.downloadArchive(sha));
+        const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
         const a = yield* (t ? t.timeEffect("archive", download) : download);
         // Includes streamed transfer and decompression even when we only write changed files.
-        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, paths, checkout?.add.bind(checkout)));
+        const filter: TarPathFilter | undefined = paths ?? (checkout ? shouldKeepValidationPath : undefined);
+        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, filter, checkout?.add.bind(checkout)));
         const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
         this.specials.set(sha, new Set(r.special));
         this.executables.set(sha, new Set(r.executable ?? []));
@@ -332,7 +439,7 @@ export class HeadTrees {
       const { dir, checkout } = yield* Effect.acquireRelease(
         Effect.sync(() => {
           const targetDir = join(this.scratch, `validation-${randomUUID()}`);
-          return { dir: targetDir, checkout: new ArchiveCheckout(targetDir) };
+          return { dir: targetDir, checkout: new ArchiveCheckout(targetDir, this.validationByteLimit) };
         }),
         ({ dir: targetDir }) => Effect.sync(() => rmSync(targetDir, { recursive: true, force: true })),
       );
@@ -353,6 +460,8 @@ export class HeadTrees {
     private readonly limits?: TarLimits,
     readonly times?: StepTimes,
     private readonly headFiles?: HeadFileCache,
+    private readonly validationByteLimit = VALIDATION_ARCHIVE_BYTE_LIMIT,
+    private readonly downloadRetry?: DownloadRetryOptions,
   ) {}
 
   private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {
@@ -439,9 +548,10 @@ const STATUS: Record<string, PrFile["status"]> = { added: "added", removed: "rem
 
 /**
  * Validation work kept by a warm instance between invocations (one per handler, like TrustedConfigLoader).
- * - `records`: parsed front matter and per-record checks by file text. Consecutive trees share almost every file, so
- *   a warm evaluation parses and checks only what changed (2026-12-13, Node 22, one core: 19.3 s to 1.2 s per tree,
- *   byte-identical issues, ~360 MB kept; peak memory over two trees fell from 2.8 to 1.8 GB).
+ * - `records`: parsed front matter and per-record checks via `LeanRecordCache` (SHA-256 content digests and an
+ *   unlinked body spool on disk instead of retaining raw file texts and Markdown bodies in V8 heap). Consecutive
+ *   trees share almost every file, so a warm evaluation parses and checks only what changed while keeping heap
+ *   usage bounded well inside `hygiene`'s 8 GiB RAM even as the repository grows past 700+ MiB.
  * - `results`: the full issue list of a tree already validated, by commit SHA, trusted policy and roster (by
  *   identity: TrustedConfigLoader keeps both objects while their files are unchanged), the live tiers (by content)
  *   and UTC day (eligibility exceptions expire by date). A retried or re-requested evaluation of the same tree skips
@@ -467,9 +577,20 @@ export function designationsKey(designations?: ReadonlyMap<string, Designation>)
 }
 
 export class TreeValidation {
-  readonly records = new RecordCache();
+  readonly records: RecordCache;
   private readonly results = new Map<string, { policy: Policy; governance: GovernanceRoster; issues: readonly Issue[] }>();
-  constructor(private readonly maxResults = 32, private readonly today: () => string = () => new Date().toISOString().slice(0, 10)) {}
+  constructor(
+    private readonly maxResults = 32,
+    private readonly today: () => string = () => new Date().toISOString().slice(0, 10),
+    spoolDir = tmpdir(),
+  ) {
+    this.records = new LeanRecordCache(spoolDir);
+  }
+
+  /** Release the underlying body spool when this cache is no longer needed. */
+  close(): void {
+    if (this.records instanceof LeanRecordCache) this.records.close();
+  }
 
   get(
     sha: string,
@@ -665,7 +786,13 @@ export const postCheckRunEffect = Effect.fn("hygiene.github.postCheckRun")(funct
   });
 });
 
-export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, event: NormalizedEvent): GithubPort {
+export function makeGithubPort(
+  gh: GitHubClient,
+  trees: HeadTrees,
+  trusted: TrustedConfig,
+  event: NormalizedEvent,
+  opts?: { prBrokerBotUserIds?: ReadonlySet<number> | readonly number[] },
+): GithubPort {
   const pulls = new Map<number, Promise<GhPull>>();
   const pull = (n: number) => {
     let p = pulls.get(n);
@@ -683,6 +810,7 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       user: p.user,
       headRepoFullName: p.head.repo?.full_name,
       headRepoOwner: p.head.repo?.owner,
+      ...(opts?.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: opts.prBrokerBotUserIds } : {}),
     });
     return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, draft: Boolean(p.draft), changed_files: p.changed_files };
   });
@@ -1146,8 +1274,15 @@ export function makeTaskApiPort(
   const postEventEffect = Effect.fn("hygiene.taskApi.postEvent")(function* (
     ev: Parameters<TaskApiPort["postEvent"]>[0],
   ): Effect.fn.Return<void, unknown> {
-    // Same webhook delivery → same internal delivery, so redeliveries are no-ops at the API.
-    const delivery = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100);
+    // Same webhook delivery, event, PR and evaluated head → same internal delivery, so redeliveries are no-ops at the
+    // API. One close webhook can evaluate several waiting PRs, so the source delivery alone is not unique. A digest
+    // suffix keeps distinct events distinct even when the readable prefix is truncated to the 100-character limit.
+    const base = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-");
+    const digest = createHash("sha256")
+      .update(JSON.stringify([event.delivery, ev.type ?? null, ev.pr ?? null, ev.head_sha ?? null]))
+      .digest("hex")
+      .slice(0, 16);
+    const delivery = `${base.slice(0, 100 - 1 - digest.length)}-${digest}`;
     yield* port(() => writeApi.postEvent(ev, delivery));
   });
 
