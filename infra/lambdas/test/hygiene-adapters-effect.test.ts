@@ -1,6 +1,6 @@
 // Effect-level tests for hygiene/adapters.ts Effect.fn workflows: scoped cleanup, TestClock schedules,
 // bounded concurrency, interruption safety, and exact error identity preservation.
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -15,8 +15,10 @@ import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import {
   DesignationsCache,
+  DOWNLOAD_RETRY_DELAYS_MS,
   HeadTrees,
   LEASE_RETRY_WAITS_MS,
+  downloadArchiveWithRetryEffect,
   MergeResultPendingError,
   POST_NETWORK_RETRIES,
   PeopleCache,
@@ -24,16 +26,19 @@ import {
   StepTimes,
   TreeValidation,
   TrustedConfigLoader,
+  VALIDATION_ARCHIVE_BYTE_LIMIT,
+  cleanupLeakedHygieneScratchDirs,
   designationsKey,
   makeGithubPort,
   makeTaskApiPort,
   postCheckRunEffect,
   resolveMergeResultEffect,
+  shouldKeepValidationPath,
   validateHeadTreeEffect,
   validateMergeTreeEffect,
   type TrustedConfig,
 } from "../hygiene/adapters.ts";
-import { BudgetExhaustedError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 
@@ -270,6 +275,52 @@ describe("HeadTrees & validateHeadTreeEffect", () => {
     await fallbackTrees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]));
     expect(downloadArchive).toHaveBeenCalledTimes(1);
     fallbackTrees.cleanup();
+  });
+
+  it("retries transient tarball download 429s with jittered backoff and wires it through HeadTrees", async () => {
+    const sha = "c".repeat(40);
+    const path = `/repos/shrincsnet/shrincs.review/tarball/${sha}`;
+    const transient = () => new GitHubError(429, "GET", path, "download failed");
+    const okBody = () => ({ body: makeTarGz({ "findings/FND-000001/finding.md": "ok\n" }) });
+
+    const sleeps: number[] = [];
+    const downloadArchive = vi.fn()
+      .mockRejectedValueOnce(transient())
+      .mockRejectedValueOnce(new GitHubError(503, "GET", path, "download failed"))
+      .mockResolvedValue(okBody());
+    const gh = { downloadArchive } as unknown as GitHubClient;
+    const d = await Effect.runPromise(downloadArchiveWithRetryEffect(gh, sha, { sleep: async (ms) => void sleeps.push(ms), random: () => 0.5 }));
+    expect(d.body).toBeDefined();
+    expect(downloadArchive).toHaveBeenCalledTimes(3);
+    // Equal jitter at random 0.5 => 75% of each base delay.
+    expect(sleeps).toEqual([DOWNLOAD_RETRY_DELAYS_MS[0]! * 0.75, DOWNLOAD_RETRY_DELAYS_MS[1]! * 0.75]);
+
+    // Jitter spans 50%..100% of the base delay.
+    for (const [unit, want] of [[0, 0.5], [1, 1]] as const) {
+      const s: number[] = [];
+      const ghOne = { downloadArchive: vi.fn().mockRejectedValueOnce(transient()).mockResolvedValue(okBody()) } as unknown as GitHubClient;
+      await Effect.runPromise(downloadArchiveWithRetryEffect(ghOne, sha, { sleep: async (ms) => void s.push(ms), random: () => unit }));
+      expect(s).toEqual([Math.round(DOWNLOAD_RETRY_DELAYS_MS[0]! * want)]);
+    }
+
+    // Non-transient errors are not retried and keep their identity.
+    for (const fatal of [new GitHubError(404, "GET", path, "not found"), new RateLimitedError(60_000), new BudgetExhaustedError(120), new Error("archive download failed")]) {
+      const failing = vi.fn().mockRejectedValue(fatal);
+      await expect(Effect.runPromise(downloadArchiveWithRetryEffect({ downloadArchive: failing } as unknown as GitHubClient, sha, { sleep: async () => {}, random: () => 0.5 })))
+        .rejects.toBe(fatal);
+      expect(failing).toHaveBeenCalledTimes(1);
+    }
+
+    // HeadTrees uses the retry wrapper: one 429 then success needs no second download after extraction succeeds.
+    const flakyDownload = vi.fn().mockRejectedValueOnce(transient()).mockResolvedValue(okBody());
+    const trees = new HeadTrees({ downloadArchive: flakyDownload } as unknown as GitHubClient, makeScratch(), undefined, undefined, undefined, undefined, { sleep: async () => {}, random: () => 1 });
+    try {
+      const repo = await Effect.runPromise(trees.loadValidationRepoEffect(HEAD, []));
+      expect(repo).toBeDefined();
+      expect(flakyDownload).toHaveBeenCalledTimes(2);
+    } finally {
+      trees.cleanup();
+    }
   });
 
   it("validateHeadTreeEffect memoizes results and respects HeadTrees.prototype.loadValidationRepo spies", async () => {
@@ -639,5 +690,70 @@ describe("DesignationsCache.getEffect & TreeValidation designationsKey", () => {
     expect(memo.get(HEAD, trusted, undefined, mapBA)).toEqual([issue]);
     expect(memo.get(HEAD, trusted, undefined, mapAOnly)).toBeUndefined();
     expect(memo.get(HEAD, trusted, undefined, undefined)).toBeUndefined();
+  });
+
+  it("raises ArchiveCheckout byte limit above 512 MiB, filters non-record dirs, and avoids /tmp spill", async () => {
+    expect(VALIDATION_ARCHIVE_BYTE_LIMIT).toBe(3 * 1024 * 1024 * 1024);
+    expect(shouldKeepValidationPath("findings/FND-000001/finding.md")).toBe(true);
+    expect(shouldKeepValidationPath("tasks/TASK-000001.md")).toBe(true);
+    expect(shouldKeepValidationPath("graveyard/GRV-000001.md")).toBe(true);
+    expect(shouldKeepValidationPath("baseline/CURRENT")).toBe(true);
+    expect(shouldKeepValidationPath("governance/maintainers.yaml")).toBe(true);
+    expect(shouldKeepValidationPath("campaigns/demo/campaign.yaml")).toBe(true);
+    expect(shouldKeepValidationPath("site/src/pages/index.astro")).toBe(false);
+    expect(shouldKeepValidationPath("rust-api/src/main.rs")).toBe(false);
+    expect(shouldKeepValidationPath("infra/lambdas/lib/tar.ts")).toBe(false);
+    expect(shouldKeepValidationPath("docs/README.md")).toBe(false);
+
+    const scratch = makeScratch();
+    const files = {
+      "baseline/CURRENT": "R4\n",
+      "tasks/TASK-000001.md": "---\nid: TASK-000001\nkind: lead-research\ntitle: Demo\n---\nbody\n",
+      "site/huge.md": "x".repeat(4096),
+      "rust-api/src/main.rs": "fn main() {}\n",
+    };
+
+    // With default 2 GiB cap (and non-record dirs filtered out), stays in memory (no spill).
+    const memTimes = new StepTimes(() => 0);
+    const memTrees = new HeadTrees(
+      { downloadArchive: async () => ({ body: makeTarGz(files) }) } as unknown as GitHubClient,
+      scratch,
+      undefined,
+      memTimes,
+    );
+    const memRepo = await Effect.runPromise(memTrees.loadValidationRepoEffect(HEAD, []));
+    expect(memRepo.baselineCurrent).toBe("R4");
+    expect(memRepo.tasks.map((t) => t.data.id)).toEqual(["TASK-000001"]);
+    expect(memTimes.report().tree_memory).toBe(1);
+    expect(memTimes.report().tree_spill).toBeUndefined();
+    expect(readdirSync(scratch)).toEqual([]);
+
+    // With an explicit tiny cap below the record payload, spills cleanly to /tmp and still loads identically.
+    const spillTimes = new StepTimes(() => 0);
+    const spillTrees = new HeadTrees(
+      { downloadArchive: async () => ({ body: makeTarGz(files) }) } as unknown as GitHubClient,
+      scratch,
+      undefined,
+      spillTimes,
+      undefined,
+      16,
+    );
+    const spillRepo = await Effect.runPromise(spillTrees.loadValidationRepoEffect(HEAD, []));
+    expect(spillRepo.baselineCurrent).toBe("R4");
+    expect(spillRepo.tasks.map((t) => t.data.id)).toEqual(["TASK-000001"]);
+    expect(spillTimes.report().tree_spill).toBe(1);
+    expect(spillTimes.report().tree_memory).toBeUndefined();
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  it("sweeps leaked validation-* and tree-* scratch directories while preserving unrelated files", () => {
+    const scratch = makeScratch();
+    mkdirSync(join(scratch, "validation-leaked-1"), { recursive: true });
+    mkdirSync(join(scratch, "tree-leaked-2"), { recursive: true });
+    mkdirSync(join(scratch, "keep-other-dir"), { recursive: true });
+
+    const removed = cleanupLeakedHygieneScratchDirs(scratch);
+    expect(removed).toBe(2);
+    expect(readdirSync(scratch)).toEqual(["keep-other-dir"]);
   });
 });
